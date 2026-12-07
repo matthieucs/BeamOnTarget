@@ -74,6 +74,7 @@ def _build_dict():
         "TRACKING_MODE": TRACKING_MODE,
         "GPU_RAY_TRACING": GPU_RAY_TRACING,
         "EM_FAST_ENGINE": EM_FAST_ENGINE,
+        "EM_GPU_ENGINE": EM_GPU_ENGINE,
         "EM_STEP_LENGTH_M": EM_STEP_LENGTH_M,
         "EM_MAX_STEPS": EM_MAX_STEPS,
         "EM_MAX_DISTANCE_M": EM_MAX_DISTANCE_M,
@@ -84,7 +85,6 @@ def _build_dict():
         "EM_MIN_STEPS_PER_GYRO_ORBIT": EM_MIN_STEPS_PER_GYRO_ORBIT,
         "EM_MAX_DEFLECTION_PER_STEP_DEG": EM_MAX_DEFLECTION_PER_STEP_DEG,
         "EM_MAX_REACTION_PROB_PER_STEP": EM_MAX_REACTION_PROB_PER_STEP,
-        "EM_GPU_ENGINE": EM_GPU_ENGINE,
         "EM_PUSHER": EM_PUSHER,
         "EM_FINE_REGION_MIN_CORNER_M": EM_FINE_REGION_MIN_CORNER_M,
         "EM_FINE_REGION_MAX_CORNER_M": EM_FINE_REGION_MAX_CORNER_M,
@@ -142,10 +142,15 @@ def _apply(d):
     g["PARTICLE_BATCH_SIZE"]        = batch
 
     g["TRACKING_MODE"]              = d.get("TRACKING_MODE", "ray")
-    # Ray mode on an NVIDIA GPU via Warp (engine/engine_gpu.py); falls back to the CPU.
+    # Optional: ray mode on an NVIDIA GPU via Warp (engine/engine_gpu.py). Off by
+    # default; when the GPU engine cannot run, the CPU engine runs instead.
     g["GPU_RAY_TRACING"]            = bool(d.get("GPU_RAY_TRACING", False))
-    # EM mode with the compiled per-particle CPU engine (engine/em_fast.py, needs numba).
+    # Optional EM engines, off by default (the standard EM engine runs; it is
+    # also what runs, with a WARNING, whenever an optional engine cannot):
+    # compiled CPU engine (engine/em_fast.py, needs numba) and GPU engine
+    # (engine/em_gpu.py, needs warp-lang). EM_GPU_ENGINE wins if both are on.
     g["EM_FAST_ENGINE"]             = bool(d.get("EM_FAST_ENGINE", False))
+    g["EM_GPU_ENGINE"]              = bool(d.get("EM_GPU_ENGINE", False))
     g["EM_STEP_LENGTH_M"]           = d.get("EM_STEP_LENGTH_M", 0.02)
     g["EM_MAX_STEPS"]               = d.get("EM_MAX_STEPS", 500)
     g["EM_MAX_DISTANCE_M"]          = d.get("EM_MAX_DISTANCE_M", None)
@@ -157,16 +162,18 @@ def _apply(d):
     # gyro-orbit in fewer than this many steps (0 = off, fixed step length).
     g["EM_MIN_STEPS_PER_GYRO_ORBIT"] = d.get("EM_MIN_STEPS_PER_GYRO_ORBIT", 0)
     # Adaptive step (0 = off): max turn of the velocity per step [deg] from B and E
-    # together, and max reaction probability per step.
+    # together, and max reaction probability per step. Both use the fields at the
+    # step start, so a long step that starts just outside a strong-field region is
+    # not shortened: cover such regions' edges with the fine-step region below.
     g["EM_MAX_DEFLECTION_PER_STEP_DEG"] = float(d.get("EM_MAX_DEFLECTION_PER_STEP_DEG", 0) or 0)
     g["EM_MAX_REACTION_PROB_PER_STEP"] = float(d.get("EM_MAX_REACTION_PROB_PER_STEP", 0) or 0)
-    # EM mode on an NVIDIA GPU (engine/em_gpu.py, needs warp-lang); falls back to the CPU.
-    g["EM_GPU_ENGINE"] = bool(d.get("EM_GPU_ENGINE", False))
-    # Pusher: "kd" = kick-drift, field at the step start (original behaviour);
-    # "dkd" = drift-kick-drift, field at mid-step (second order, much more
-    # accurate with large or variable steps).
+    # Pusher: "kd" = kick-drift, field at the step start (default, the original
+    # scheme); "dkd" = drift-kick-drift, field at mid-step: second order in smooth
+    # fields, first order where the field jumps (e.g. the RID edges) and on steps
+    # cut by a reaction.
     g["EM_PUSHER"] = str(d.get("EM_PUSHER", "kd") or "kd").lower()
-    # Fine-step region (box): steps touching it use EM_FINE_STEP_LENGTH_M (0 = off).
+    # Fine-step region (box): steps whose straight path touches it use
+    # EM_FINE_STEP_LENGTH_M (0 = off).
     g["EM_FINE_REGION_MIN_CORNER_M"] = d.get("EM_FINE_REGION_MIN_CORNER_M", None)
     g["EM_FINE_REGION_MAX_CORNER_M"] = d.get("EM_FINE_REGION_MAX_CORNER_M", None)
     g["EM_FINE_STEP_LENGTH_M"] = float(d.get("EM_FINE_STEP_LENGTH_M", 0) or 0)

@@ -32,11 +32,16 @@ Adaptive step (optional, also in the standard and GPU engines):
 EM_MAX_DEFLECTION_PER_STEP_DEG limits the turn of the velocity in one step
 from the magnetic and electric fields together, so a long EM_STEP_LENGTH_M
 can be used and steps shrink where the fields are strong (e.g. the RID);
-EM_MAX_REACTION_PROB_PER_STEP limits the chance of a reaction in one step,
-so long steps stay accurate in dense gas (one reaction per step at most).
+EM_MAX_REACTION_PROB_PER_STEP limits the chance of a reaction in one step.
+Both read the fields at the step start: a long step that starts just outside
+a strong-field region is not shortened, so cover such regions and their
+edges with the fine-step region (EM_FINE_REGION_*), which looks along the
+step. Hits are found on the straight chord of each step.
 
-Enable with "EM_FAST_ENGINE": true. Falls back to the standard engine when
-Numba is missing, a field uses a 3D grid file, or impact records are on.
+Optional: enable with "EM_FAST_ENGINE": true (off by default; the standard
+engine is unchanged and stays the default). The standard engine runs instead,
+with a WARNING, when Numba is missing, a field uses a 3D grid file, impact
+records are on, or the run fails.
 """
 import math
 import os
@@ -49,6 +54,7 @@ import trimesh
 from tqdm import tqdm
 
 from beamontarget.engine import engine as std_engine
+from beamontarget.engine import engine_used
 from beamontarget.engine.em_tables import field_tables, reaction_tables
 from beamontarget.interactions.em_tracker_v2 import SEGMENT_DTYPE
 
@@ -336,7 +342,7 @@ def _compile():
                 if oob:
                     active[i] = False
                     break
-                if max_dist > 0.0 and travel[i] >= max_dist:
+                if travel[i] >= max_dist:          # +inf when EM_MAX_DISTANCE_M is unset
                     active[i] = False
                     break
                 if min_e >= 0.0:
@@ -421,7 +427,7 @@ def run_simulation_em_fast(scene_mesh, face_offsets, face_counts, particle_sourc
                 em_fine_region_max_m=em_fine_region_max_m, em_fine_step_length_m=em_fine_step_length_m)
 
     def fallback(why):
-        print(f"  - Fast EM engine not used: {why}. Running the standard EM engine.")
+        print(f"  - WARNING: Fast EM engine not used: {why}. Running the standard EM engine instead.")
         return std_engine.run_simulation_em_track_then_bvh(
             scene_mesh, face_offsets, face_counts, particle_sources_list, deposition_model, **args)
 
@@ -441,212 +447,222 @@ def run_simulation_em_fast(scene_mesh, face_offsets, face_counts, particle_sourc
     except NotImplementedError as exc:
         return fallback(f"unsupported reaction model ({exc})")
 
-    push = _compile()
-    num_objects = len(face_counts)
-    available = os.cpu_count() or 1
-    n_threads = available if num_cpu_cores == -1 else max(1, int(num_cpu_cores))
-    if em_bvh_checkpoint_distance_m:
-        ck = max(1, int(math.ceil(em_bvh_checkpoint_distance_m / em_step_length_m)))
-    else:
-        ck = DEFAULT_CHECKPOINT_STEPS
-    max_gyro, max_defl, p_max = step_limits(em_min_steps_per_gyro_orbit,
-                                            em_max_deflection_per_step_deg,
-                                            em_max_reaction_prob_per_step)
-    dkd, fine = pusher_options(em_pusher, em_fine_region_min_m, em_fine_region_max_m, em_fine_step_length_m)
-    use_bb = bounding_box_min_corner_m is not None and bounding_box_max_corner_m is not None
-    if use_bb:
-        a = np.asarray(bounding_box_min_corner_m, np.float64); b = np.asarray(bounding_box_max_corner_m, np.float64)
-        bbmin, bbmax = np.minimum(a, b), np.maximum(a, b)
-    else:
-        bbmin = bbmax = np.zeros(3)
-    max_dist = float(em_max_distance_m) if em_max_distance_m is not None else -1.0
-    min_e = float(em_min_energy_ev) if em_min_energy_ev is not None else -1.0
-    table_args = (F.modes, F.values, F.scales, F.line_x, F.line_y, F.line_off, F.line_len, F.rid,
-                  bool(R.enabled), int(R.xs_mode), float(R.xs_log10_e0), float(R.xs_dlog10),
-                  np.ascontiguousarray(R.xs_table), R.xs_const, int(R.dens_mode),
-                  float(R.dens_background), R.dens_s, R.dens_v, R.dens_dir,
-                  use_bb, bbmin, bbmax, max_dist, min_e)
+    def _run():
+        push = _compile()
+        num_objects = len(face_counts)
+        available = os.cpu_count() or 1
+        n_threads = available if num_cpu_cores == -1 else max(1, int(num_cpu_cores))
+        if em_bvh_checkpoint_distance_m:
+            ck = max(1, int(math.ceil(em_bvh_checkpoint_distance_m / em_step_length_m)))
+        else:
+            ck = DEFAULT_CHECKPOINT_STEPS
+        max_gyro, max_defl, p_max = step_limits(em_min_steps_per_gyro_orbit,
+                                                em_max_deflection_per_step_deg,
+                                                em_max_reaction_prob_per_step)
+        dkd, fine = pusher_options(em_pusher, em_fine_region_min_m, em_fine_region_max_m, em_fine_step_length_m)
+        use_bb = bounding_box_min_corner_m is not None and bounding_box_max_corner_m is not None
+        if use_bb:
+            a = np.asarray(bounding_box_min_corner_m, np.float64); b = np.asarray(bounding_box_max_corner_m, np.float64)
+            bbmin, bbmax = np.minimum(a, b), np.maximum(a, b)
+        else:
+            bbmin = bbmax = np.zeros(3)
+        # Same rule as the standard engine: any value (0 included) stops a particle
+        # once it has travelled that far; unset = no limit.
+        max_dist = float(em_max_distance_m) if em_max_distance_m is not None else float("inf")
+        min_e = float(em_min_energy_ev) if em_min_energy_ev is not None else -1.0
+        table_args = (F.modes, F.values, F.scales, F.line_x, F.line_y, F.line_off, F.line_len, F.rid,
+                      bool(R.enabled), int(R.xs_mode), float(R.xs_log10_e0), float(R.xs_dlog10),
+                      np.ascontiguousarray(R.xs_table), R.xs_const, int(R.dens_mode),
+                      float(R.dens_background), R.dens_s, R.dens_v, R.dens_dir,
+                      use_bb, bbmin, bbmax, max_dist, min_e)
 
-    if not _quiet:
-        print("\nInitializing fast EM engine (compiled per-particle push)...")
-        print(f"  - {n_threads} thread(s), chunks of {CHUNK:,} particles, Embree check every {ck} step(s)")
-        print(f"  - Reactions: {'on' if R.enabled else 'off'}"
-              + (f"; adaptive step: deflection <= {em_max_deflection_per_step_deg} deg" if max_defl > 0 else "")
-              + (f"; reaction probability <= {p_max:g} per step" if p_max > 0 else ""))
-        print(f"  - Pusher: {'drift-kick-drift' if dkd else 'kick-drift'}"
-              + (f"; fine-step region {fine[1:4].tolist()} .. {fine[4:7].tolist()} m, step {fine[7]:g} m"
-                 if fine[0] > 0 else ""))
-    t0 = time.perf_counter()
-    intersector = trimesh.ray.ray_pyembree.RayMeshIntersector(scene_mesh)
-    wrap = intersector._scene
-    # Commit Embree's scene once, before any thread queries it.
-    wrap.scene.run(np.zeros((1, 3), np.float32), np.array([[1, 0, 0]], np.float32))
-    # Compile (or load from cache) once in this thread.
-    push(np.zeros((1, 3)), np.array([[1.0, 0, 0]]), np.zeros(1, np.int64), np.ones(1),
-         np.ones(1, np.bool_), np.zeros(1), 1, em_step_length_m, max_gyro, max_defl, p_max,
-         *table_args, 1,
-         np.zeros((1, 1, 3)), np.zeros((1, 1, 3)), np.zeros((1, 1, 3)), np.zeros((1, 1), np.int64),
-         np.zeros((1, 1), np.bool_), dkd, fine)
-    if not _quiet:
-        print(f"  - Setup and compilation: {time.perf_counter() - t0:.1f} s")
+        if not _quiet:
+            print("\nInitializing fast EM engine (compiled per-particle push)...")
+            print(f"  - {n_threads} thread(s), chunks of {CHUNK:,} particles, Embree check every {ck} step(s)")
+            print(f"  - Reactions: {'on' if R.enabled else 'off'}"
+                  + (f"; adaptive step: deflection <= {em_max_deflection_per_step_deg} deg" if max_defl > 0 else "")
+                  + (f"; reaction probability <= {p_max:g} per step" if p_max > 0 else ""))
+            print(f"  - Pusher: {'drift-kick-drift' if dkd else 'kick-drift'}"
+                  + (f"; fine-step region {fine[1:4].tolist()} .. {fine[4:7].tolist()} m, step {fine[7]:g} m"
+                     if fine[0] > 0 else ""))
+        t0 = time.perf_counter()
+        intersector = trimesh.ray.ray_pyembree.RayMeshIntersector(scene_mesh)
+        wrap = intersector._scene
+        # Commit Embree's scene once, before any thread queries it.
+        wrap.scene.run(np.zeros((1, 3), np.float32), np.array([[1, 0, 0]], np.float32))
+        # Compile (or load from cache) once in this thread.
+        push(np.zeros((1, 3)), np.array([[1.0, 0, 0]]), np.zeros(1, np.int64), np.ones(1),
+             np.ones(1, np.bool_), np.zeros(1), 1, em_step_length_m, max_gyro, max_defl, p_max,
+             *table_args, 1,
+             np.zeros((1, 1, 3)), np.zeros((1, 1, 3)), np.zeros((1, 1, 3)), np.zeros((1, 1), np.int64),
+             np.zeros((1, 1), np.bool_), dkd, fine)
+        if not _quiet:
+            print(f"  - Setup and compilation: {time.perf_counter() - t0:.1f} s")
 
-    total_particles = sum(int(s.num_particles) for s in particle_sources_list)
-    n_chunks = math.ceil(total_particles / CHUNK) if total_particles else 0
-    base_seed = int(np.random.randint(0, 2**31 - 1))
-    offsets_arr = np.asarray(face_offsets)
-    lock = threading.Lock()
-    stats = {"out_of_steps": 0}
+        total_particles = sum(int(s.num_particles) for s in particle_sources_list)
+        n_chunks = math.ceil(total_particles / CHUNK) if total_particles else 0
+        base_seed = int(np.random.randint(0, 2**31 - 1))
+        offsets_arr = np.asarray(face_offsets)
+        lock = threading.Lock()
+        stats = {"out_of_steps": 0}
 
-    tracker, recorder = std_engine._setup_trajectory_export(
-        particle_sources_list, trajectory_export_enabled, trajectory_export_max_particles)
-    tri_v0 = np.asarray(scene_mesh.triangles[:, 0, :]) if recorder is not None else None
-    tri_n = np.asarray(scene_mesh.face_normals) if recorder is not None else None
+        tracker, recorder = std_engine._setup_trajectory_export(
+            particle_sources_list, trajectory_export_enabled, trajectory_export_max_particles)
+        tri_v0 = np.asarray(scene_mesh.triangles[:, 0, :]) if recorder is not None else None
+        tri_n = np.asarray(scene_mesh.face_normals) if recorder is not None else None
 
-    def run_chunk(batch, chunk_idx):
-        n = len(batch["origins"])
-        pos = batch["origins"].astype(np.float64, copy=True)
-        mass = batch["masses_kg"].astype(np.float64, copy=True)
-        charge = batch["charge_states"].astype(np.int64, copy=True)
-        current = batch["currents_a"].astype(np.float64, copy=True)
-        energy0 = batch["energies_ev"].astype(np.float64)
-        speed = np.sqrt(2.0 * np.maximum(energy0, 0.0) * ELEMENTARY_CHARGE_C / np.maximum(mass, 1e-30))
-        vel = batch["directions"].astype(np.float64) * speed[:, None]
-        active = np.ones(n, np.bool_)
-        travel = np.zeros(n)
-        seg_s = np.empty((n, ck, 3)); seg_e = np.empty((n, ck, 3)); seg_v = np.empty((n, ck, 3))
-        seg_q = np.empty((n, ck), np.int64)
-        seg_ok = np.empty((n, ck), np.bool_)
-        src_idx = batch["source_indices"].astype(np.int32)
-        hit_tri, hit_dep, hit_cs = [], [], []
+        def run_chunk(batch, chunk_idx):
+            n = len(batch["origins"])
+            pos = batch["origins"].astype(np.float64, copy=True)
+            mass = batch["masses_kg"].astype(np.float64, copy=True)
+            charge = batch["charge_states"].astype(np.int64, copy=True)
+            current = batch["currents_a"].astype(np.float64, copy=True)
+            energy0 = batch["energies_ev"].astype(np.float64)
+            speed = np.sqrt(2.0 * np.maximum(energy0, 0.0) * ELEMENTARY_CHARGE_C / np.maximum(mass, 1e-30))
+            vel = batch["directions"].astype(np.float64) * speed[:, None]
+            active = np.ones(n, np.bool_)
+            travel = np.zeros(n)
+            seg_s = np.empty((n, ck, 3)); seg_e = np.empty((n, ck, 3)); seg_v = np.empty((n, ck, 3))
+            seg_q = np.empty((n, ck), np.int64)
+            seg_ok = np.empty((n, ck), np.bool_)
+            src_idx = batch["source_indices"].astype(np.int32)
+            hit_tri, hit_dep, hit_cs = [], [], []
 
-        allowed = None
-        traj_offset = chunk_idx * CHUNK      # chunks never exceed CHUNK, so ids stay unique
-        if tracker is not None:
+            allowed = None
+            traj_offset = chunk_idx * CHUNK      # chunks never exceed CHUNK, so ids stay unique
+            if tracker is not None:
+                with lock:
+                    allowed = tracker.reserve(batch["source_indices"]) or None
+            allowed_arr = np.fromiter(allowed, dtype=np.int64) if allowed else None
+
+            step = 0
+            while step < em_max_steps and active.any():
+                k = min(ck, int(em_max_steps) - step)
+                push(pos, vel, charge, mass, active, travel, k, em_step_length_m, max_gyro, max_defl, p_max,
+                     *table_args, (base_seed + 7919 * chunk_idx + step) % (2**31 - 1),
+                     seg_s, seg_e, seg_v, seg_q, seg_ok, dkd, fine)
+                idx = np.flatnonzero(seg_ok[:, :k].reshape(-1))      # particle-major: p * k + step
+                pending_hits = None
+                if allowed_arr is not None and idx.size:
+                    pp, kk = np.nonzero(seg_ok[allowed_arr, :k])
+                    if pp.size:
+                        gp = allowed_arr[pp]
+                        segs = np.empty(pp.size, dtype=SEGMENT_DTYPE)
+                        segs["particle_id"] = gp
+                        segs["step_index"] = step + kk
+                        segs["start_pos"] = seg_s[gp, kk]
+                        segs["end_pos"] = seg_e[gp, kk]
+                        segs["velocity"] = seg_v[gp, kk]
+                        segs["mass_kg"] = mass[gp]
+                        segs["charge_state"] = seg_q[gp, kk]
+                        segs["kinetic_energy_ev"] = energy0[gp]
+                        segs["current_a"] = current[gp]
+                        segs["source_index"] = src_idx[gp]
+                        recorder.add_segments(segs, allowed, particle_id_offset=traj_offset)
+                if idx.size:
+                    s = seg_s[:, :k].reshape(-1, 3)[idx]
+                    e = seg_e[:, :k].reshape(-1, 3)[idx]
+                    d = e - s
+                    L = np.sqrt(np.einsum("ij,ij->i", d, d))
+                    good = L > 1e-14
+                    dirs = np.zeros_like(d)
+                    dirs[good] = d[good] / L[good, None]
+                    tri = wrap.scene.run(((s - wrap.origin) * wrap.scale).astype(np.float32),
+                                         dirs.astype(np.float32),
+                                         dists=((L + 1e-9) * wrap.scale).astype(np.float32))
+                    hit = (tri != -1) & good
+                    if hit.any():
+                        hseg = idx[hit]
+                        pid = hseg // k
+                        _, first = np.unique(pid, return_index=True)   # earliest step per particle
+                        hseg, pid, htri = hseg[first], pid[first], tri[hit][first].astype(np.int64)
+                        v = seg_v[:, :k].reshape(-1, 3)[hseg]
+                        qh = seg_q[:, :k].reshape(-1)[hseg]
+                        e_ev = 0.5 * mass[pid] * np.einsum("ij,ij->i", v, v) / ELEMENTARY_CHARGE_C
+                        dep = e_ev * current[pid] / np.maximum(np.abs(qh), 1) * deposition_model(e_ev)
+                        hit_tri.append(htri); hit_dep.append(np.broadcast_to(dep, htri.shape).astype(np.float64))
+                        hit_cs.append(qh)
+                        active[pid] = False
+                        if allowed_arr is not None:
+                            sel = np.isin(pid, allowed_arr)
+                            if sel.any():
+                                pending_hits = {}
+                                for sg, p_, t_, en, qq in zip(hseg[sel], pid[sel], htri[sel], e_ev[sel], qh[sel]):
+                                    o = seg_s[:, :k].reshape(-1, 3)[sg]
+                                    dvec = seg_e[:, :k].reshape(-1, 3)[sg] - o
+                                    den = float(np.dot(dvec, tri_n[t_]))
+                                    t = float(np.dot(tri_v0[t_] - o, tri_n[t_])) / den if abs(den) > 1e-300 else 0.0
+                                    pending_hits[int(p_)] = (int(step + sg % k), o + min(max(t, 0.0), 1.0) * dvec,
+                                                             int(qq), float(en))
+                if pending_hits:
+                    recorder.truncate_at_impact(pending_hits, particle_id_offset=traj_offset)
+                step += k
             with lock:
-                allowed = tracker.reserve(batch["source_indices"]) or None
-        allowed_arr = np.fromiter(allowed, dtype=np.int64) if allowed else None
+                stats["out_of_steps"] += int(active.sum())
+            if hit_tri:
+                return np.concatenate(hit_tri), np.concatenate(hit_dep), np.concatenate(hit_cs)
+            return np.zeros(0, np.int64), np.zeros(0), np.zeros(0, np.int64)
 
-        step = 0
-        while step < em_max_steps and active.any():
-            k = min(ck, int(em_max_steps) - step)
-            push(pos, vel, charge, mass, active, travel, k, em_step_length_m, max_gyro, max_defl, p_max,
-                 *table_args, (base_seed + 7919 * chunk_idx + step) % (2**31 - 1),
-                 seg_s, seg_e, seg_v, seg_q, seg_ok, dkd, fine)
-            idx = np.flatnonzero(seg_ok[:, :k].reshape(-1))      # particle-major: p * k + step
-            pending_hits = None
-            if allowed_arr is not None and idx.size:
-                pp, kk = np.nonzero(seg_ok[allowed_arr, :k])
-                if pp.size:
-                    gp = allowed_arr[pp]
-                    segs = np.empty(pp.size, dtype=SEGMENT_DTYPE)
-                    segs["particle_id"] = gp
-                    segs["step_index"] = step + kk
-                    segs["start_pos"] = seg_s[gp, kk]
-                    segs["end_pos"] = seg_e[gp, kk]
-                    segs["velocity"] = seg_v[gp, kk]
-                    segs["mass_kg"] = mass[gp]
-                    segs["charge_state"] = seg_q[gp, kk]
-                    segs["kinetic_energy_ev"] = energy0[gp]
-                    segs["current_a"] = current[gp]
-                    segs["source_index"] = src_idx[gp]
-                    recorder.add_segments(segs, allowed, particle_id_offset=traj_offset)
-            if idx.size:
-                s = seg_s[:, :k].reshape(-1, 3)[idx]
-                e = seg_e[:, :k].reshape(-1, 3)[idx]
-                d = e - s
-                L = np.sqrt(np.einsum("ij,ij->i", d, d))
-                good = L > 1e-14
-                dirs = np.zeros_like(d)
-                dirs[good] = d[good] / L[good, None]
-                tri = wrap.scene.run(((s - wrap.origin) * wrap.scale).astype(np.float32),
-                                     dirs.astype(np.float32),
-                                     dists=((L + 1e-9) * wrap.scale).astype(np.float32))
-                hit = (tri != -1) & good
-                if hit.any():
-                    hseg = idx[hit]
-                    pid = hseg // k
-                    _, first = np.unique(pid, return_index=True)   # earliest step per particle
-                    hseg, pid, htri = hseg[first], pid[first], tri[hit][first].astype(np.int64)
-                    v = seg_v[:, :k].reshape(-1, 3)[hseg]
-                    qh = seg_q[:, :k].reshape(-1)[hseg]
-                    e_ev = 0.5 * mass[pid] * np.einsum("ij,ij->i", v, v) / ELEMENTARY_CHARGE_C
-                    dep = e_ev * current[pid] / np.maximum(np.abs(qh), 1) * deposition_model(e_ev)
-                    hit_tri.append(htri); hit_dep.append(np.broadcast_to(dep, htri.shape).astype(np.float64))
-                    hit_cs.append(qh)
-                    active[pid] = False
-                    if allowed_arr is not None:
-                        sel = np.isin(pid, allowed_arr)
-                        if sel.any():
-                            pending_hits = {}
-                            for sg, p_, t_, en, qq in zip(hseg[sel], pid[sel], htri[sel], e_ev[sel], qh[sel]):
-                                o = seg_s[:, :k].reshape(-1, 3)[sg]
-                                dvec = seg_e[:, :k].reshape(-1, 3)[sg] - o
-                                den = float(np.dot(dvec, tri_n[t_]))
-                                t = float(np.dot(tri_v0[t_] - o, tri_n[t_])) / den if abs(den) > 1e-300 else 0.0
-                                pending_hits[int(p_)] = (int(step + sg % k), o + min(max(t, 0.0), 1.0) * dvec,
-                                                         int(qq), float(en))
-            if pending_hits:
-                recorder.truncate_at_impact(pending_hits, particle_id_offset=traj_offset)
-            step += k
-        with lock:
-            stats["out_of_steps"] += int(active.sum())
-        if hit_tri:
-            return np.concatenate(hit_tri), np.concatenate(hit_dep), np.concatenate(hit_cs)
-        return np.zeros(0, np.int64), np.zeros(0), np.zeros(0, np.int64)
+        n_faces_total = int(sum(face_counts))
+        acc = {}   # charge state -> float64 per-face accumulator
+        t1 = time.perf_counter()
+        chunks = std_engine._iter_particle_batches(particle_sources_list, CHUNK)
+        with ThreadPoolExecutor(max_workers=n_threads) as ex, \
+                tqdm(total=n_chunks, desc="EM chunks", disable=_quiet) as pbar:
+            futures = {}
+            submitted = 0
 
-    n_faces_total = int(sum(face_counts))
-    acc = {}   # charge state -> float64 per-face accumulator
-    t1 = time.perf_counter()
-    chunks = std_engine._iter_particle_batches(particle_sources_list, CHUNK)
-    with ThreadPoolExecutor(max_workers=n_threads) as ex, \
-            tqdm(total=n_chunks, desc="EM chunks", disable=_quiet) as pbar:
-        futures = {}
-        submitted = 0
+            def top_up():
+                nonlocal submitted
+                while len(futures) < 3 * n_threads:
+                    try:
+                        b = next(chunks)
+                    except StopIteration:
+                        return
+                    futures[ex.submit(run_chunk, b, submitted)] = None
+                    submitted += 1
 
-        def top_up():
-            nonlocal submitted
-            while len(futures) < 3 * n_threads:
-                try:
-                    b = next(chunks)
-                except StopIteration:
-                    return
-                futures[ex.submit(run_chunk, b, submitted)] = None
-                submitted += 1
-
-        top_up()
-        while futures:
-            done, _ = wait(futures, return_when=FIRST_COMPLETED)
-            for fut in done:
-                del futures[fut]
-                tri, dep, cs = fut.result()
-                for c in np.unique(cs):
-                    msk = cs == c
-                    a = acc.setdefault(int(c), np.zeros(n_faces_total))
-                    np.add.at(a, tri[msk], dep[msk])
-                pbar.update(1)
             top_up()
-    elapsed = time.perf_counter() - t1
-    if recorder is not None:
-        std_engine._save_trajectory_export(recorder, trajectory_export_dir)
+            while futures:
+                done, _ = wait(futures, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    del futures[fut]
+                    tri, dep, cs = fut.result()
+                    for c in np.unique(cs):
+                        msk = cs == c
+                        a = acc.setdefault(int(c), np.zeros(n_faces_total))
+                        np.add.at(a, tri[msk], dep[msk])
+                    pbar.update(1)
+                top_up()
+        elapsed = time.perf_counter() - t1
+        if recorder is not None:
+            std_engine._save_trajectory_export(recorder, trajectory_export_dir)
 
-    def split(a):
-        return [a[int(o):int(o) + int(c)].astype(np.float32) for o, c in zip(offsets_arr, face_counts)]
+        def split(a):
+            return [a[int(o):int(o) + int(c)].astype(np.float32) for o, c in zip(offsets_arr, face_counts)]
 
-    total_acc = np.zeros(n_faces_total)
-    for a in acc.values():
-        total_acc += a
-    final_power = split(total_acc)
-    per_species = {c: split(a) for c, a in acc.items()}
-    total_deposited = float(total_acc.sum())
-    if not _quiet:
-        print(f"  - Traced {total_particles:,} particles in {elapsed:.1f} s "
-              f"({total_particles / max(elapsed, 1e-9) / 1e6:.2f} M particles/s)")
-        print(f"Total power deposited: {total_deposited:.2f} W")
-        if stats["out_of_steps"]:
-            print(f"  WARNING: {stats['out_of_steps']:,} of {total_particles:,} particles were still in "
-                  f"flight when EM_MAX_STEPS ({int(em_max_steps)}) ran out and deposited nothing.")
-        for c in sorted(per_species):
-            sp = float(acc[c].sum())
-            label = {-1: "H-", 0: "H0", 1: "H+"}.get(c, f"q={c}")
-            print(f"  Species {label}: {sp:.2f} W ({100 * sp / total_deposited if total_deposited else 0:.1f}%)")
-    return final_power, std_engine._empty_impact_data(num_objects), per_species
+        total_acc = np.zeros(n_faces_total)
+        for a in acc.values():
+            total_acc += a
+        final_power = split(total_acc)
+        per_species = {c: split(a) for c, a in acc.items()}
+        total_deposited = float(total_acc.sum())
+        if not _quiet:
+            print(f"  - Traced {total_particles:,} particles in {elapsed:.1f} s "
+                  f"({total_particles / max(elapsed, 1e-9) / 1e6:.2f} M particles/s)")
+            print(f"Total power deposited: {total_deposited:.2f} W")
+            if stats["out_of_steps"]:
+                print(f"  WARNING: {stats['out_of_steps']:,} of {total_particles:,} particles were still in "
+                      f"flight when EM_MAX_STEPS ({int(em_max_steps)}) ran out and deposited nothing.")
+            for c in sorted(per_species):
+                sp = float(acc[c].sum())
+                label = {-1: "H-", 0: "H0", 1: "H+"}.get(c, f"q={c}")
+                print(f"  Species {label}: {sp:.2f} W ({100 * sp / total_deposited if total_deposited else 0:.1f}%)")
+        if not _quiet:
+            engine_used.record("em-fast")
+        return final_power, std_engine._empty_impact_data(num_objects), per_species
+
+    try:
+        return _run()
+    except Exception as exc:   # e.g. a Numba compilation error: the standard engine runs instead
+        return fallback(f"the run failed ({exc.__class__.__name__}: {exc})")

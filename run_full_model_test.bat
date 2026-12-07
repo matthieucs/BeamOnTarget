@@ -7,7 +7,7 @@ REM  compares them with the results you already have in OUTPUT_MF.
 REM  Double-click it. Safe to run again: steps already done are skipped.
 REM
 REM    1. checks this is the COPY (never the original) and its venv
-REM    2. adds the new code from BeamOnTarget_update_v4.zip if needed
+REM    2. adds the new code from BeamOnTarget_update_v5.zip if needed
 REM    3. installs warp-lang (GPU) and numba
 REM    4. checks the GPU and Numba
 REM    5. takes the configuration (and DENSITY folder) from the original
@@ -71,8 +71,8 @@ echo [2/7] New code
 call :code_is_new
 if not errorlevel 1 goto :code_ok
 set "ZIP="
-if exist "%ROOT%\BeamOnTarget_update_v4.zip" set "ZIP=%ROOT%\BeamOnTarget_update_v4.zip"
-if not defined ZIP if exist "%USERPROFILE%\Downloads\BeamOnTarget_update_v4.zip" set "ZIP=%USERPROFILE%\Downloads\BeamOnTarget_update_v4.zip"
+if exist "%ROOT%\BeamOnTarget_update_v5.zip" set "ZIP=%ROOT%\BeamOnTarget_update_v5.zip"
+if not defined ZIP if exist "%USERPROFILE%\Downloads\BeamOnTarget_update_v5.zip" set "ZIP=%USERPROFILE%\Downloads\BeamOnTarget_update_v5.zip"
 if not defined ZIP goto :no_zip
 echo       Extracting %ZIP%
 powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath '%ZIP%' -DestinationPath '%ROOT%' -Force"
@@ -181,7 +181,7 @@ goto :fail
 echo ERROR: the new environment still does not use this folder's code. Send Claude this window's text.
 goto :fail
 :no_zip
-echo ERROR: BeamOnTarget_update_v4.zip not found. Put it in %ROOT% or in your Downloads folder.
+echo ERROR: BeamOnTarget_update_v5.zip not found. Put it in %ROOT% or in your Downloads folder.
 goto :fail
 :extract_failed
 echo ERROR: extracting the zip did not add the new files.

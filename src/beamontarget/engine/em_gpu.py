@@ -5,8 +5,9 @@
 """
 EM mode on an NVIDIA GPU (NVIDIA Warp): fields, reactions and geometry in one kernel.
 
-Enable with "EM_GPU_ENGINE": true. One GPU thread follows one particle for its
-whole life:
+Optional: enable with "EM_GPU_ENGINE": true (off by default; the standard EM
+engine is unchanged and stays the default). One GPU thread follows one
+particle for its whole life:
 
 1. samples it from its beamlet (GaussianTwissBeam, as in engine_gpu.py);
 2. at every step: time step with the same jitter and optional limits as the
@@ -18,19 +19,31 @@ whole life:
    step's straight segment is checked against the mesh BVH;
 3. at the first hit, adds 1/2 m v^2 * I / max(|q|,1) * deposition fraction
    to that triangle's total for the charge state of that step (float64
-   atomics), and stops.
+   atomics), and stops. The deposition fraction comes from a float64 table
+   over 0 .. 2 x the highest source energy (em_fraction_model); hits outside
+   it are counted and reported with a WARNING.
 
 Nothing per particle is stored or copied back; positions and velocities are
 double precision, the mesh query single precision (as in Embree).
 
 The physics is the same as engine.run_simulation_em_track_then_bvh and
 em_fast.run_simulation_em_fast, read from the same tables (em_tables.py).
-Random streams differ, so results agree within Monte Carlo noise.
+Random streams differ, so results agree within Monte Carlo noise. Random
+numbers are counter-based (engine_gpu.define_rng): one stream per global
+particle index, from one 64-bit run seed drawn from numpy's global generator.
 
-Falls back to the fast CPU engine (or the standard one) when the GPU or Warp
-is missing, sources are not GaussianTwissBeam, impact records are on, or a
-field / reaction model has no table form. Trajectory export comes from a
-small separate sample traced by the fast CPU engine (needs numba).
+Limits shared with the other engines: each step is checked against the mesh
+as a straight chord from its start to its end (with long, strongly bent
+steps a grazing hit on an edge can differ by the chord's sag, about
+L * angle / 8); and the step limits use the field at the step start (see
+config.py, EM_MAX_DEFLECTION_PER_STEP_DEG).
+
+The standard EM engine runs instead, with a WARNING, when the GPU or Warp is
+missing, sources are not GaussianTwissBeam, impact records are on, a field or
+reaction model has no table form (e.g. 3D grid field files), or anything fails
+on the GPU (compilation, GPU memory, a driver reset). Trajectory export comes
+from a small separate sample, selected as the standard engine selects it and
+traced by the fast CPU engine (needs numba).
 """
 import copy
 import math
@@ -41,10 +54,11 @@ from tqdm import tqdm
 
 from beamontarget.engine import engine as std_engine
 from beamontarget.engine import engine_gpu
+from beamontarget.engine import engine_used
 from beamontarget.engine.em_tables import field_tables, reaction_tables
 from beamontarget.particles.particles import GaussianTwissBeam
 
-TARGET_LAUNCH_S = 0.5            # aim for short launches (Windows display-driver timeout ~2 s)
+TARGET_LAUNCH_S = 0.25           # aim for short launches (Windows display-driver timeout ~2 s)
 MIN_CHUNK, MAX_CHUNK = 1 << 14, 1 << 23
 
 _kernel = None
@@ -55,6 +69,7 @@ def _build_kernel():
     if _kernel is not None:
         return _kernel
     wp = engine_gpu._wp
+    rng_key, rng_uniform, rng_normal = engine_gpu.define_rng(wp)
 
     @wp.func
     def field_value(c: int, x: wp.float64, y: wp.float64, modes: wp.array(dtype=wp.int32),
@@ -110,7 +125,7 @@ def _build_kernel():
                  alpha: wp.array(dtype=wp.vec2), erange: wp.array(dtype=wp.vec2),
                  cur_pp: wp.array(dtype=wp.float64), src_mass: wp.array(dtype=wp.float64),
                  src_charge: wp.array(dtype=wp.int32),
-                 start: wp.int64, count: int, seed: int,
+                 start: wp.int64, count: int, seed: wp.uint64,
                  step_len: wp.float64, max_steps: int,
                  max_gyro: wp.float64, max_defl: wp.float64, log_keep: wp.float64,
                  modes: wp.array(dtype=wp.int32), fvals: wp.array(dtype=wp.float64),
@@ -123,8 +138,8 @@ def _build_kernel():
                  dens_v: wp.array(dtype=wp.float64), dens_dir: wp.vec3d,
                  use_bb: int, bbmin: wp.vec3d, bbmax: wp.vec3d, max_dist: wp.float64, min_e: wp.float64,
                  dkd: int, fine_on: int, fine_lo: wp.vec3d, fine_hi: wp.vec3d, fine_step: wp.float64,
-                 frac_mode: int, frac_const: float, frac_table: wp.array(dtype=wp.float32),
-                 frac_e0: float, frac_de: float,
+                 frac_mode: int, frac_const: wp.float64, frac_table: wp.array(dtype=wp.float64),
+                 frac_e0: wp.float64, frac_de: wp.float64,
                  n_faces: int, acc: wp.array(dtype=wp.float64), counters: wp.array(dtype=wp.int64)):
         tid = wp.tid()
         if tid >= count:
@@ -141,12 +156,13 @@ def _build_kernel():
             else:
                 hi_s = mid_s - 1
         s = lo_s
-        rng = wp.rand_init(seed, tid)
+        # Counter-based random numbers: one stream per global particle index.
+        key = rng_key(seed, gidx)
         # --- sample the particle (same formulas as GaussianTwissBeam.generate)
-        u1x = wp.randn(rng)
-        u2x = wp.randn(rng)
-        u1y = wp.randn(rng)
-        u2y = wp.randn(rng)
+        u1x = float(rng_normal(key, 0))
+        u2x = float(rng_normal(key, 2))
+        u1y = float(rng_normal(key, 4))
+        u2y = float(rng_normal(key, 6))
         ps = pos_scale[s]
         an = ang_scale[s]
         al = alpha[s]
@@ -157,9 +173,9 @@ def _build_kernel():
         o32 = center[s] + xpos * uvec[s] + ypos * vvec[s]
         d32 = wp.normalize(mdir[s] + xpr * uvec[s] + ypr * vvec[s])
         er = erange[s]
-        e0 = wp.float64(wp.randf(rng, er[0], er[1]))
-        if er[1] <= er[0]:
-            e0 = wp.float64(er[0])
+        # Uniform over the range in either order, as numpy's uniform(lo, hi) does.
+        e0 = wp.float64(er[0]) + (wp.float64(er[1]) - wp.float64(er[0])) * rng_uniform(key, 8)
+        draw = int(9)
         m = src_mass[s]
         q = src_charge[s]
         cur = cur_pp[s]
@@ -177,7 +193,8 @@ def _build_kernel():
             if speed <= wp.float64(1e-12):
                 alive = 0
                 break
-            jitter = wp.float64(wp.randf(rng, 0.9, 1.1))
+            jitter = wp.float64(0.9) + wp.float64(0.2) * rng_uniform(key, draw)
+            draw += 1
             dt = step_len * jitter / speed
             # --- fine-step region: shorten a step whose straight path would touch the box
             if fine_on == 1:
@@ -323,7 +340,8 @@ def _build_kernel():
                         dt = wp.min(dt, log_keep * (jitter / wp.float64(1.1)) / rate)
                     continue
                 if rate > zero:
-                    u = wp.float64(wp.randf(rng))
+                    u = rng_uniform(key, draw)
+                    draw += 1
                     u = wp.min(u, wp.float64(1.0 - 1.0e-7))
                     t_ev = -wp.log(one - u) / rate
                     if t_ev < dt:
@@ -338,7 +356,8 @@ def _build_kernel():
                         else:
                             nx = px + vx * t_ev; ny = py + vy * t_ev; nz = pz + vz * t_ev
                         if q == -1:
-                            u2 = wp.float64(wp.randf(rng))
+                            u2 = rng_uniform(key, draw)
+                            draw += 1
                             if u2 < rate0 / rate:
                                 q = 0
                             else:
@@ -357,12 +376,16 @@ def _build_kernel():
                 hit = wp.mesh_query_ray(mesh, origin, direc, float(seg) * 1.000001 + 1.0e-9)
                 if hit.result:
                     e_hit = wp.float64(0.5) * m * (vx * vx + vy * vy + vz * vz) / QE
-                    fr = wp.float64(frac_const)
+                    fr = frac_const
                     if frac_mode == 1:
-                        xf = wp.clamp((float(e_hit) - frac_e0) / frac_de, 0.0, float(frac_table.shape[0] - 1))
-                        jf = wp.min(int(xf), frac_table.shape[0] - 2)
-                        wf = xf - float(jf)
-                        fr = wp.float64(frac_table[jf] * (1.0 - wf) + frac_table[jf + 1] * wf)
+                        nt = frac_table.shape[0]
+                        xr = (e_hit - frac_e0) / frac_de
+                        if xr < zero or xr > wp.float64(nt - 1):
+                            wp.atomic_add(counters, 2, wp.int64(1))   # outside the table: clamped
+                        xf = wp.clamp(xr, zero, wp.float64(nt - 1))
+                        jf = wp.min(int(xf), nt - 2)
+                        wf = xf - wp.float64(jf)
+                        fr = frac_table[jf] * (one - wf) + frac_table[jf + 1] * wf
                     qa = wp.abs(q_seg)
                     if qa < 1:
                         qa = 1
@@ -376,7 +399,7 @@ def _build_kernel():
             px = nx; py = ny; pz = nz
             if alive == 0:
                 break
-            if max_dist > zero and travel >= max_dist:
+            if travel >= max_dist:                      # +inf when EM_MAX_DISTANCE_M is unset
                 alive = 0
                 break
             if min_e >= zero:
@@ -389,6 +412,27 @@ def _build_kernel():
 
     _kernel = em_trace
     return em_trace
+
+
+FRACTION_TABLE_SIZE = 65537
+
+
+def em_fraction_model(deposition_model, sources):
+    """Deposition fraction for the GPU kernel: a constant, or a float64 table.
+
+    Unlike ray mode, a particle's energy at the hit can differ from its start
+    energy (the RID's electric field accelerates or decelerates ions), so the
+    table spans 0 .. 2 x the highest source energy, with 65537 points (about
+    27 eV apart for a 0.9 MeV beam), and the kernel counts hits outside it.
+    The CPU engines evaluate deposition_model(e) exactly.
+    """
+    e_hi = max(max(float(s.energy_range[0]), float(s.energy_range[1])) for s in sources)
+    hi = max(2.0 * e_hi, 1.0)
+    grid = np.linspace(0.0, hi, FRACTION_TABLE_SIZE)
+    vals = np.broadcast_to(np.asarray(deposition_model(grid), dtype=np.float64), grid.shape)
+    if np.all(vals == vals[0]):
+        return 0, float(vals[0]), np.zeros(2), 0.0, 1.0
+    return 1, 0.0, np.ascontiguousarray(vals, dtype=np.float64), 0.0, float(grid[1] - grid[0])
 
 
 def run_simulation_em_gpu(scene_mesh, face_offsets, face_counts, particle_sources_list,
@@ -421,10 +465,11 @@ def run_simulation_em_gpu(scene_mesh, face_offsets, face_counts, particle_source
                 em_fine_region_max_m=em_fine_region_max_m, em_fine_step_length_m=em_fine_step_length_m)
 
     def fallback(why):
-        from beamontarget.engine import em_fast
-        print(f"  - GPU EM engine not used: {why}.")
-        return em_fast.run_simulation_em_fast(scene_mesh, face_offsets, face_counts, particle_sources_list,
-                                              deposition_model, **args)
+        # The standard EM engine, unchanged, runs instead (never the fast engine:
+        # a fallback must land on the reference implementation).
+        print(f"  - WARNING: GPU EM engine not used: {why}. Running the standard EM engine instead.")
+        return std_engine.run_simulation_em_track_then_bvh(
+            scene_mesh, face_offsets, face_counts, particle_sources_list, deposition_model, **args)
 
     num_objects = len(face_counts)
     ok, desc = engine_gpu.gpu_status()
@@ -442,6 +487,25 @@ def run_simulation_em_gpu(scene_mesh, face_offsets, face_counts, particle_source
     except NotImplementedError as exc:
         return fallback(f"no table form ({exc})")
 
+    try:
+        return _run_gpu(scene_mesh, face_offsets, face_counts, particle_sources_list,
+                        deposition_model, desc, F, R, args)
+    except Exception as exc:   # compile error, out of GPU memory, driver reset (TDR), ...
+        return fallback(f"the GPU run failed ({exc.__class__.__name__}: {exc})")
+
+
+def _run_gpu(scene_mesh, face_offsets, face_counts, particle_sources_list, deposition_model,
+             desc, F, R, args):
+    em_step_length_m = args["em_step_length_m"]
+    em_max_steps = args["em_max_steps"]
+    em_max_distance_m = args["em_max_distance_m"]
+    em_min_energy_ev = args["em_min_energy_ev"]
+    em_min_steps_per_gyro_orbit = args["em_min_steps_per_gyro_orbit"]
+    em_max_deflection_per_step_deg = args["em_max_deflection_per_step_deg"]
+    em_max_reaction_prob_per_step = args["em_max_reaction_prob_per_step"]
+    bounding_box_min_corner_m = args["bounding_box_min_corner_m"]
+    bounding_box_max_corner_m = args["bounding_box_max_corner_m"]
+    num_objects = len(face_counts)
     wp = engine_gpu._wp
     kern = _build_kernel()
     print("\nInitializing GPU EM engine...")
@@ -450,14 +514,15 @@ def run_simulation_em_gpu(scene_mesh, face_offsets, face_counts, particle_source
     scene = engine_gpu.GpuScene(scene_mesh)
     dev = scene.device
     prm = engine_gpu._twiss_parameters(particle_sources_list)
-    frac_mode, frac_const, frac_table, frac_e0, frac_de = engine_gpu._fraction_model(
+    frac_mode, frac_const, frac_table, frac_e0, frac_de = em_fraction_model(
         deposition_model, particle_sources_list)
     max_gyro = (2.0 * np.pi / float(em_min_steps_per_gyro_orbit)) if em_min_steps_per_gyro_orbit else -1.0
     max_defl = np.deg2rad(float(em_max_deflection_per_step_deg)) if em_max_deflection_per_step_deg else -1.0
     p_max = float(em_max_reaction_prob_per_step) if em_max_reaction_prob_per_step else -1.0
     log_keep = -math.log1p(-p_max) if 0.0 < p_max < 1.0 else -1.0
     from beamontarget.engine.em_fast import pusher_options
-    dkd, fine = pusher_options(em_pusher, em_fine_region_min_m, em_fine_region_max_m, em_fine_step_length_m)
+    dkd, fine = pusher_options(args["em_pusher"], args["em_fine_region_min_m"],
+                               args["em_fine_region_max_m"], args["em_fine_step_length_m"])
     use_bb = bounding_box_min_corner_m is not None and bounding_box_max_corner_m is not None
     bbmin = np.minimum(bounding_box_min_corner_m, bounding_box_max_corner_m) if use_bb else np.zeros(3)
     bbmax = np.maximum(bounding_box_min_corner_m, bounding_box_max_corner_m) if use_bb else np.zeros(3)
@@ -473,7 +538,7 @@ def run_simulation_em_gpu(scene_mesh, face_offsets, face_counts, particle_source
     src_charge = [int(s.charge_state) for s in particle_sources_list]
     nf = scene.num_faces
     acc = wp.zeros(3 * nf, dtype=wp.float64, device=dev)
-    counters = wp.zeros(2, dtype=wp.int64, device=dev)
+    counters = wp.zeros(3, dtype=wp.int64, device=dev)   # hits, out of steps, outside fraction table
     static = [
         wp.array(prm["offsets"], dtype=wp.int64, device=dev), len(particle_sources_list),
         a(prm["center"], wp.vec3), a(prm["uvec"], wp.vec3), a(prm["vvec"], wp.vec3), a(prm["mdir"], wp.vec3),
@@ -488,12 +553,12 @@ def run_simulation_em_gpu(scene_mesh, face_offsets, face_counts, particle_source
         int(R.dens_mode), float(R.dens_background), a(R.dens_s, wp.float64), a(R.dens_v, wp.float64),
         wp.vec3d(*[float(x) for x in R.dens_dir]),
         int(use_bb), wp.vec3d(*[float(x) for x in bbmin]), wp.vec3d(*[float(x) for x in bbmax]),
-        float(em_max_distance_m) if em_max_distance_m is not None else -1.0,
+        float(em_max_distance_m) if em_max_distance_m is not None else float("inf"),
         float(em_min_energy_ev) if em_min_energy_ev is not None else -1.0,
         int(dkd), int(fine[0] > 0 and fine[7] < float(em_step_length_m)),
         wp.vec3d(*[float(x) for x in fine[1:4]]), wp.vec3d(*[float(x) for x in fine[4:7]]), float(fine[7]),
-        int(frac_mode), float(frac_const), wp.array(frac_table, dtype=wp.float32, device=dev),
-        float(frac_e0), float(frac_de), int(nf), acc, counters]
+        int(frac_mode), wp.float64(frac_const), a(frac_table, wp.float64),
+        wp.float64(frac_e0), wp.float64(frac_de), int(nf), acc, counters]
     wp.synchronize()
     print(f"  - Mesh BVH and tables on the GPU in {time.perf_counter() - t0:.1f} s; "
           f"reactions {'on' if R.enabled else 'off'}"
@@ -505,28 +570,34 @@ def run_simulation_em_gpu(scene_mesh, face_offsets, face_counts, particle_source
 
     total = int(prm["offsets"][-1])
     t1 = time.perf_counter()
-    start, chunk = 0, 1 << 16
+    seed = engine_gpu.run_seed()                 # one 64-bit seed per run (np.random.seed works)
+    start, chunk = 0, MIN_CHUNK
     with tqdm(total=total, desc="GPU EM particles", unit="p", unit_scale=True) as pbar:
         while start < total:
             count = min(chunk, total - start)
-            seed = int(np.random.randint(0, 2**31 - 1))
             tl = time.perf_counter()
             wp.launch(kern, dim=count, device=dev,
-                      inputs=[scene.mesh.id, *static, wp.int64(start), count, seed, *physics])
+                      inputs=[scene.mesh.id, *static, wp.int64(start), count, wp.uint64(seed), *physics])
             wp.synchronize_device(dev)
             dt_l = time.perf_counter() - tl
             start += count
             pbar.update(count)
-            # size the next launch for ~TARGET_LAUNCH_S
+            # Size the next launch for ~TARGET_LAUNCH_S: grow by at most 2x, shrink at once.
+            # Launch time per particle varies along the source list (slow sources,
+            # e.g. ones aimed into the RID), so growth stays cautious.
             scale = TARGET_LAUNCH_S / max(dt_l, 1e-3)
-            chunk = int(min(MAX_CHUNK, max(MIN_CHUNK, count * min(scale, 4.0))))
+            chunk = int(min(MAX_CHUNK, max(MIN_CHUNK, count * min(scale, 2.0))))
     elapsed = time.perf_counter() - t1
-    hits, lost = (int(x) for x in counters.numpy())
+    hits, lost, off_table = (int(x) for x in counters.numpy())
     print(f"  - Traced {total:,} particles in {elapsed:.1f} s ({total / max(elapsed, 1e-9) / 1e6:.2f} M particles/s); "
           f"{hits:,} hit the geometry")
     if lost:
         print(f"  WARNING: {lost:,} of {total:,} particles were still in flight when EM_MAX_STEPS "
               f"({int(em_max_steps)}) ran out and deposited nothing.")
+
+    if off_table:
+        print(f"  WARNING: {off_table:,} hits had an energy outside the deposition-fraction table "
+              f"({frac_e0:.4g} .. {frac_e0 + frac_de * (len(frac_table) - 1):.4g} eV) and used its edge value.")
 
     acc_np = acc.numpy().reshape(3, nf)
 
@@ -542,9 +613,10 @@ def run_simulation_em_gpu(scene_mesh, face_offsets, face_counts, particle_source
         sp = float(acc_np[q + 1].sum())
         print(f"  Species {({-1: 'H-', 0: 'H0', 1: 'H+'})[q]}: {sp:.2f} W ({100 * sp / total_dep if total_dep else 0:.1f}%)")
 
-    if trajectory_export_enabled:
+    if args["trajectory_export_enabled"]:
         _export_trajectories(scene_mesh, face_offsets, face_counts, particle_sources_list,
                              deposition_model, args)
+    engine_used.record("em-gpu")
     return final_power, std_engine._empty_impact_data(num_objects), per_species
 
 
@@ -557,12 +629,12 @@ def _export_trajectories(scene_mesh, face_offsets, face_counts, sources, deposit
             print(f"  - Trajectory export skipped: {desc}.")
             return
         t0 = time.perf_counter()
-        n_origins = max(1, len({int(s.source_index) for s in sources}))
-        per_source = max(1, math.ceil(int(args["trajectory_export_max_particles"]) / n_origins))
+        # The particles the standard engine would record: the first ones of each
+        # beam origin, in source order (engine_gpu.trajectory_sample_plan).
         small = []
-        for s in sources:
-            c = copy.copy(s)
-            c.num_particles = min(per_source, int(s.num_particles))
+        for pos, n in engine_gpu.trajectory_sample_plan(sources, args["trajectory_export_max_particles"]):
+            c = copy.copy(sources[pos])
+            c.num_particles = n
             small.append(c)
         kw = dict(args)
         kw["num_cpu_cores"] = 1

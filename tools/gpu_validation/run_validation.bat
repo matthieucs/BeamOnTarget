@@ -9,19 +9,20 @@ REM
 REM  What it does:
 REM    1. refuses to run in the original install
 REM    2. makes sure the copy has its OWN Python environment (venv)
-REM    3. adds the new code from BeamOnTarget_update_v2.zip if needed
-REM    4. installs warp-lang (GPU) and numba (fast EM engine)
-REM    5. checks the code location, the GPU and Numba
+REM    3. checks the GPU engine is in the code
+REM    4. installs warp-lang (and numba when the fast EM engine is present)
+REM    5. checks the GPU
 REM    6. dry run: stops if reference results are missing
 REM    7. runs the validation at low priority and opens report.md
 REM =====================================================================
 
 REM ---- Settings: edit these lines if needed ----------------------------
-REM The original install. This script refuses to run there.
-set "ORIGINAL=D:\scharfm1\Documents\Giulio\4 - Exit Scraper\BeamOnTarget-main\BeamOnTarget-main"
+REM Optional: an install this script must never run in (e.g. one used for
+REM production runs). Empty = no such check.
+set "ORIGINAL="
 REM Configs to validate, relative to the copy, separated by spaces.
-REM To also test the fast EM engine add:  CONFIGURATION\ES_CONFIG_MF.json
-set "CONFIGS=CONFIGURATION\ES_TEST_RUN.json"
+REM Add EM-mode configurations to also test the fast EM engine.
+set "CONFIGS=config_beamline_example.json"
 REM Only beam files whose name contains this text (empty = all of them).
 set "ONLY="
 REM 1 = also time the standard engine once per case (as long as a normal run).
@@ -66,31 +67,27 @@ if errorlevel 1 goto :still_wrong_code
 :venv_ok
 echo       OK: this copy has its own environment.
 
-REM ---- 3. New code ---------------------------------------------------------
-echo [2/6] New engines in the code
-if exist "%ROOT%\src\beamontarget\engine\em_fast.py" if exist "%ROOT%\src\beamontarget\engine\engine_gpu.py" goto :code_ok
-set "ZIP="
-if exist "%ROOT%\BeamOnTarget_update_v2.zip" set "ZIP=%ROOT%\BeamOnTarget_update_v2.zip"
-if not defined ZIP if exist "%USERPROFILE%\Downloads\BeamOnTarget_update_v2.zip" set "ZIP=%USERPROFILE%\Downloads\BeamOnTarget_update_v2.zip"
-if not defined ZIP goto :no_zip
-echo       Extracting %ZIP%
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath '%ZIP%' -DestinationPath '%ROOT%' -Force"
-if not exist "%ROOT%\src\beamontarget\engine\em_fast.py" goto :extract_failed
-:code_ok
-echo       OK: GPU engine and fast EM engine present.
+REM ---- 3. Code ---------------------------------------------------------------
+echo [2/6] GPU engine in the code
+if not exist "%ROOT%\src\beamontarget\engine\engine_gpu.py" goto :no_engine
+echo       OK
 
 REM ---- 4. Packages ---------------------------------------------------------
-echo [3/6] warp-lang and numba
-"%PY%" -c "import warp, numba" >nul 2>&1
+set "PKGS=warp-lang"
+set "IMPORTS=warp"
+if exist "%ROOT%\src\beamontarget\engine\em_fast.py" set "PKGS=warp-lang numba"
+if exist "%ROOT%\src\beamontarget\engine\em_fast.py" set "IMPORTS=warp, numba"
+echo [3/6] Packages: %PKGS%
+"%PY%" -c "import %IMPORTS%" >nul 2>&1
 if not errorlevel 1 goto :packages_ok
-"%PY%" -m pip install warp-lang numba
+"%PY%" -m pip install %PKGS%
 if errorlevel 1 goto :pip_failed
 :packages_ok
 echo       OK: packages installed.
 
 REM ---- 5. Checks -----------------------------------------------------------
 echo [4/6] Checks
-"%PY%" -c "from beamontarget.engine import engine_gpu, em_fast; ok, d = engine_gpu.gpu_status(); okf, df = em_fast.status(); print('      GPU  :', d); print('      Numba:', df); raise SystemExit(0 if ok and okf else 4)"
+"%PY%" -c "from beamontarget.engine import engine_gpu; ok, d = engine_gpu.gpu_status(); print('      GPU  :', d); raise SystemExit(0 if ok else 4)"
 if errorlevel 1 goto :engines_missing
 
 REM ---- 6. Dry run -----------------------------------------------------------
@@ -148,17 +145,14 @@ goto :fail
 :still_wrong_code
 echo ERROR: the new environment still does not use this folder's code. Send Claude this window's text.
 goto :fail
-:no_zip
-echo ERROR: BeamOnTarget_update_v2.zip not found. Put it in %ROOT% or in your Downloads folder.
-goto :fail
-:extract_failed
-echo ERROR: extracting the zip did not add the new engine files.
+:no_engine
+echo ERROR: this copy has no src\beamontarget\engine\engine_gpu.py (an older BeamOnTarget version).
 goto :fail
 :pip_failed
-echo ERROR: pip could not install warp-lang / numba. Read its messages above.
+echo ERROR: pip could not install %PKGS%. Read its messages above.
 goto :fail
 :engines_missing
-echo ERROR: the GPU or Numba is not usable (see the two lines above).
+echo ERROR: the GPU is not usable (see the line above).
 echo        "no CUDA GPU" usually means the NVIDIA driver needs updating.
 goto :fail
 :missing_refs

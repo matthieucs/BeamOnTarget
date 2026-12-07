@@ -24,15 +24,8 @@ output files — all from a graphical interface or the command line.
   colour bar.
 - **High-Performance Engine** — Uses `trimesh` with the `pyembree`
   ray-tracing backend for extremely fast intersection calculations.
-- **GPU Ray Tracing** — Optional NVIDIA GPU engine for ray mode (NVIDIA
-  Warp): particles are generated, traced and summed on the GPU. A
-  1.28-billion-particle scenario is traced in 9.5 s on an RTX A4000,
-  236x faster than the single-core CPU engine on a production case, and
-  validated against CPU results (see [Faster simulations](#faster-simulations)).
-- **Parallel Processing** — Ray mode uses `NUM_CPU_CORES` worker processes;
-  EM mode runs as many batches at once as the cores and free memory allow,
-  and an optional compiled engine (Numba) traces EM particles about 3x
-  faster per core.
+- **Parallel Processing** — Leverages `joblib` to distribute work
+  across multiple CPU cores.
 - **Memory-Safe Design** — Handles billions of particles without
   storing them all in memory simultaneously.
 - **Folder-Centric Geometry** — Organise `.stl` files into folders;
@@ -273,147 +266,110 @@ Results are saved as `.vtp` files in the output directory (default
 
 ---
 
-## Faster simulations
+## GPU ray tracing (optional)
 
-BeamOnTarget has four optional accelerations. Each is switched on per
-configuration, falls back to the standard engine (saying why in the log)
-when it cannot run, and gives results that agree with the standard engine
-within Monte Carlo noise.
+Ray mode can run on an NVIDIA GPU. The CPU engine stays the default and is
+unchanged; the GPU engine is an option beside it.
 
-| Mode | Option (GUI / config key) | Needs | What it does |
-|---|---|---|---|
-| Ray | *Use GPU (ray tracing)* / `"GPU_RAY_TRACING": true` | NVIDIA GPU, `pip install warp-lang` | Generates, traces and sums every particle on the GPU; only one power value per triangle comes back. |
-| Ray | `NUM_CPU_CORES` | — | CPU engine on that many worker processes (each with its own Embree scene and particle generation). |
-| EM | *Fast EM engine* / `"EM_FAST_ENGINE": true` | `pip install numba` | Compiled per-particle push (fields and beam-gas reactions) in cache-sized chunks: ~3x faster per core, ~1/4 of the memory, scales with cores. Not yet with 3D grid field files. |
-| EM | *GPU EM engine* / `"EM_GPU_ENGINE": true` | NVIDIA GPU, `pip install warp-lang numba` | One GPU thread per particle: sampling, fields, reactions, mesh hits and power sums on the GPU. Falls back to the fast EM engine. |
-| EM | `NUM_CPU_CORES` | — | Runs as many batches at once as the cores and the free RAM allow; the log shows the memory estimate behind the choice. |
+| Option (GUI / config key) | Needs | Default |
+|---|---|---|
+| *Use GPU (ray tracing)* / `"GPU_RAY_TRACING": true` | NVIDIA GPU, `pip install -e .[gpu]` (warp-lang) | off |
 
-Install both optional packages with `pip install -e .[gpu,fast]` (or
-`pip install warp-lang numba` in the BeamOnTarget environment).
+One GPU thread per particle samples the particle from its beamlet's Twiss
+parameters (the same formulas as `GaussianTwissBeam`), finds its first hit on
+the mesh and adds its power to that triangle; only one total per triangle
+comes back. Results agree with the CPU engine within Monte Carlo noise; they
+are not bit-identical to it. Each particle draws its random numbers from its
+own counter-based stream (a hash of the run seed, the particle index and the
+draw number), so `np.random.seed(...)` before a run makes GPU runs repeatable.
 
-### Validation
+The CPU engine runs instead, with a `WARNING` line in the log saying why,
+when Warp or a CUDA GPU is missing, when a source is not a `GaussianTwissBeam`
+(`.bl` files give `GaussianTwissBeam`), when impact records are requested, or
+when anything fails on the GPU (compilation, GPU memory, a driver reset). The
+`TIMING` line of each run names the engine that actually ran.
 
-The GPU engine was checked against existing CPU results on 27 beam
-scenarios of a production neutral-beam case (3 divergences x 3 tilts x 3
-orientation bends; 1,280 beamlets, 1,000,000 particles per beamlet, i.e.
-1.28 billion particles per scenario) on an NVIDIA RTX A4000:
+Trajectory export works: the trajectories come from a small separate sample,
+selected as the CPU engine selects them and traced on the GPU mesh (their
+power is not added).
 
-- **27/27 scenarios pass.** On the component receiving 76–99 % of the beam,
-  GPU and CPU totals agree within 0.007 %; every component carrying at
-  least 0.1 % of the beam agrees within 0.25 %, and within the run-to-run
-  noise of that component.
-- **Same power maps.** Where per-triangle results were saved, the
-  cell-by-cell difference between GPU and CPU results equals the
-  difference between two GPU runs (e.g. 0.2 % on the main component,
-  9 % on the exit scraper): the GPU reproduces the distribution of
-  power, not only the totals.
-- **Speed.** Each whole scenario run (loading the geometry, tracing,
-  writing all result files) took 0.6–1.1 min on the GPU. Measured
-  speed-ups are below.
+### Validation and speed
 
-### Benchmark
+Checked against existing CPU results on 27 beam scenarios of a production
+neutral-beam case (1,280 beamlets, 1.28 billion particles each) on an NVIDIA
+RTX A4000: on the component receiving 76–99 % of the beam, totals agree within
+0.007 %; every component carrying at least 0.1 % of the beam agrees within
+0.25 %, and the cell-by-cell differences equal those between two GPU runs.
+Tracing one scenario took 9.5 s on the GPU against 37 min on one CPU core
+(whole run, with geometry loading and output files: 43 s against 38 min).
 
-One of those scenarios (1,280 beamlets, 1.28 billion particles), on an
-NVIDIA RTX A4000 and a 32-thread Intel Xeon (Ice Lake) workstation, measured
-with `tools/gpu_validation/benchmark.py`:
+`tests/test_gpu_ray.py` compares both engines on generated meshes (a distant
+source, a source on a surface, two objects with an energy spread) and checks
+the random streams and the fallback; it runs the GPU kernels on Warp's CPU
+device, so it needs no GPU:
+`BEAMONTARGET_WARP_DEVICE=cpu python -m pytest tests`.
 
-| Engine | Tracing time | Whole run | Particles per second |
-|---|---|---|---|
-| CPU, 1 core (official engine; ignores `NUM_CPU_CORES` in ray mode) | 2,243 s (37 min) | 2,294 s (38 min) | 0.57 M/s |
-| CPU, 4 cores (`NUM_CPU_CORES` = 4) | 743 s (12 min) | 774 s (13 min) | 1.7 M/s |
-| **GPU, RTX A4000** | **9.5 s** | **43 s** | **135 M/s** |
+To compare on your own cases, `tools/gpu_validation/validate_gpu.py`
+(Windows: `run_validation.bat`) reruns configurations on the GPU twice, into a
+separate folder, and compares them with your existing results (the A-vs-B gap
+is the noise baseline); `tools/gpu_validation/benchmark.py`
+(`run_benchmark.bat`) times the GPU and CPU engines on one case. Every run
+prints `TIMING` lines with the time of each phase.
 
-- **The GPU traces 236x faster than one core and 78x faster than four**
-  (whole run: 54x and 18x). Geometry loading (24 s) is now the largest part
-  of a GPU run.
-- **Same results.** On the component receiving 80 % of the beam, GPU and
-  CPU power maps differ by 0.24 % cell by cell, exactly the noise between
-  two GPU runs; component totals agree within 0.01 % on the three main
-  components.
-- **More particles for the same time.** The noise on the power map falls as
-  1/sqrt(particles), and the GPU keeps its pace as the count grows:
+## Faster EM mode (optional)
 
-| Particles per beamlet | Particles | GPU tracing time | Cell-by-cell noise on the main component |
-|---|---|---|---|
-| 1,000,000 | 1.28 billion | 9.5 s | 0.24 % |
-| 4,000,000 | 5.12 billion | 33 s | 0.13 % |
-| 10,000,000 | 12.8 billion | 81 s | 0.08 % |
+Two optional engines for `TRACKING_MODE: "em_track_then_bvh"` sit beside the
+standard EM engine, which is unchanged and stays the default. Each runs the
+standard engine instead, with a `WARNING` line saying why, whenever it cannot
+run (package or GPU missing, impact records requested, a 3D grid field file,
+non-`GaussianTwissBeam` sources for the GPU, or any failure during the run).
 
-The fast EM engine was checked on the beamline example with a magnetic
-field (uniform and axial profiles): totals and cell-by-cell maps agree with
-the standard EM engine within run-to-run noise, at about 3x the speed per
-core and a quarter of the memory.
+| Option (GUI / config key) | Needs | What it does |
+|---|---|---|
+| *Fast EM engine* / `"EM_FAST_ENGINE": true` | `pip install -e .[fast]` (numba) | Compiled per-particle push with fields and beam-gas reactions, in cache-sized chunks on `NUM_CPU_CORES` threads; Embree for the hits. |
+| *GPU EM engine* / `"EM_GPU_ENGINE": true` | NVIDIA GPU, `pip install -e .[gpu]` | One GPU thread per particle: sampling, fields (line profiles, RID), reactions, mesh hits and power sums on the GPU. |
 
-With beam-gas reactions (H⁻ stripping, H⁰ ionisation, H⁺ charge exchange)
-and the RID field on the same example, the three EM engines agree within
-noise (8 runs each, standard vs GPU kernel: largest gap 0.08 %, chi² 17 for
-11 components). The fast engine is ~2.7x faster than the standard one on the
-same cores.
+Both read the fields, cross-sections and gas density from the same tables
+(`engine/em_tables.py`) and follow the standard engine step for step (jitter,
+step limits, Boris push, at most one reaction per step with the step cut at
+the reaction point). The standard engine also gains a memory check: it runs
+as many batches at once as `NUM_CPU_CORES` and the free RAM allow.
 
-### EM accuracy: pusher and step length
+On a full neutral-beam model (magnetic field profiles, RID electric field,
+beam-gas reactions; 128 million particles, NVIDIA RTX A4000) the GPU EM engine
+agreed with the standard engine within noise on both scenarios tested: 0.02 %
+on the two components taking 99.5 % of the power, and cell by cell. A run took
+2.5 min against about 2 h on 8 threads.
 
-The standard EM pusher is *kick-drift*: the field is read at the start of a
-step, then the particle moves a full step with the new velocity. Because
-every step has a random length (±10 % jitter, used to avoid beating against
-the mesh), this scheme is only **first order** in the step length: its error
-falls in proportion to the step, not to its square.
+### Pusher and step length (optional settings)
 
-`"EM_PUSHER": "dkd"` (GUI: *Pusher*) uses *drift-kick-drift* instead: half
-a drift, the Boris kick with the field at that mid-point, then the other half.
-It is second order whatever the step lengths, at the same cost per step.
-`"kd"` stays the default so that existing results are reproduced.
+`EM_PUSHER` chooses how the field enters a step: `"kd"` (default, the
+original scheme) reads it at the step start, then moves the particle a full
+step; `"dkd"` (drift-kick-drift) moves half a step, kicks with the field
+there, then moves the other half. With steps of random length (the ±10 %
+jitter), `"kd"` is first order in the step length; `"dkd"` is second order in
+smooth fields, at the same cost per step, and first order where the field
+jumps (the RID edges) and on steps cut by a reaction.
 
-A fine-step region shortens only the steps that touch a box, e.g. around the
-RID where the electric field is strong and switches sign between channels:
-`EM_FINE_REGION_MIN_CORNER_M`, `EM_FINE_REGION_MAX_CORNER_M`,
-`EM_FINE_STEP_LENGTH_M` (GUI: *Fine region*, *Fine step*). Steps are long
-elsewhere and short in the box.
+`EM_FINE_REGION_MIN_CORNER_M` / `EM_FINE_REGION_MAX_CORNER_M` /
+`EM_FINE_STEP_LENGTH_M` give a box in which steps are short: any step whose
+straight path touches the box uses the fine step. Use it around the RID,
+with a margin that covers its edges. The adaptive limits
+`EM_MAX_DEFLECTION_PER_STEP_DEG` and `EM_MAX_REACTION_PROB_PER_STEP` read the
+field at the step start, so they do not shorten a long step that starts just
+outside a strong-field region; the fine-step region does. Hits are found on
+each step's straight chord, so with long, strongly bent steps a grazing hit on
+an edge can move by the chord's sag.
 
-Measured on the beamline example (RID at 20 kV, test magnetic-field
-profiles, beam-gas reactions), against a converged reference
-(drift-kick-drift, 0.0125–0.025 m). Deviation = power-weighted RMS over the
-11 components (two-run noise of the reference: 0.08 %):
+On the beamline example with a 20 kV RID field and test magnetic profiles,
+against a converged reference (`"dkd"`, 0.0125–0.025 m), as power-weighted
+RMS deviation over the components (reference noise 0.08 %): `"kd"` at 0.1 m
+1.9 % (3–5 % on some RID panels); `"dkd"` at 0.1 m 0.1–0.3 %; `"dkd"` at
+0.5 m with a 0.05 m step around the RID 0.2–0.3 %, about twice as fast as
+0.1 m. These numbers depend on the fields: `tools/gpu_validation/em_step_study.py`
+(Windows: `run_em_step_study.bat`) measures them on your own case.
 
-| Pusher, step | Deviation | Worst component | Run time (fast engine, 2 threads) |
-|---|---|---|---|
-| kick-drift, 0.1 m (common setting) | 1.9 % | 4–5 % (RID, scraper) | 10 s |
-| kick-drift, 0.025 m | 0.5 % | 1–5 % | 30 s |
-| drift-kick-drift, 0.1 m | 0.1–0.3 % | ≤ 1.2 % | 11 s |
-| **drift-kick-drift, 0.5 m, 0.05 m in the RID box** | **0.2–0.3 %** | ≤ 1.7 % | **6 s** |
-
-Kick-drift needs much shorter steps to converge; drift-kick-drift with a
-fine-step region is both faster and closer to the converged answer. The
-adaptive limits `EM_MAX_DEFLECTION_PER_STEP_DEG` and
-`EM_MAX_REACTION_PROB_PER_STEP` remain available; reactions themselves are
-sampled exactly (exponential event times, step cut at the reaction) and do
-not need short steps.
-
-These numbers depend on the fields: check a case of your own with
-`tools/gpu_validation/em_step_study.py` (Windows: `run_em_step_study.bat`),
-which runs one beam file with a converged reference (twice, for the noise),
-your settings, drift-kick-drift, and drift-kick-drift with a fine-step box
-around the RID, and reports the deviation and time of each.
-
-### Check and measure on your own cases
-
-Both tools rerun your existing configurations in their own output folders;
-your configurations and results are never modified.
-
-- `tools/gpu_validation/validate_gpu.py` (Windows: double-click
-  `tools/gpu_validation/run_validation.bat`) reruns every scenario of the
-  given configurations with the new engine, twice, and compares them with
-  the results you already have. Its `report.md` gives, per component, the
-  gap to your results next to the gap between the two new runs, and a
-  PASS/CHECK verdict. EM configurations use the fast EM engine, or the GPU
-  EM engine with `--em-gpu`.
-- `tools/gpu_validation/benchmark.py` (Windows: `run_benchmark.bat`) runs one
-  scenario on the GPU, on the multi-core CPU engine and, optionally, on one
-  core, and reports the time of each phase, the speed-up, the GPU-vs-CPU
-  agreement and how the noise falls with more particles.
-
-Every run also prints one `TIMING` line per scenario (geometry loading,
-preparation, engine, output files, particles per second), so the time
-spent in each phase can be read from any log.
+`tests/test_em_engines.py` compares the three EM engines on generated meshes.
 
 ---
 
@@ -583,8 +539,6 @@ automatically.  Key packages:
 | `scipy` | Smoothing algorithms |
 | `joblib` | Parallel processing |
 | `tqdm` | Progress bars |
-| `warp-lang` (optional, `[gpu]`) | GPU ray tracing in ray mode |
-| `numba` (optional, `[fast]`) | Fast compiled EM engine |
 
 ---
 

@@ -284,8 +284,9 @@ def trace_particle_batch_em_only(
 
         dkd = pusher == "dkd"
         if dkd:
-            # Drift-kick-drift: the kick uses the fields at the half-drift point,
-            # which keeps second order accuracy with a step that changes every step.
+            # Drift-kick-drift: the kick uses the fields at the half-drift point.
+            # Second order in smooth fields, also with a step that changes every
+            # step; first order where the field jumps and on steps cut by a reaction.
             p_half = p + v * (0.5 * dt)[:, np.newaxis]
             e_field, b_field = field_provider.sample(p_half, particle_time[active_idx] + 0.5 * dt)
         v_next = boris_push(v, q_over_m, dt, e_field, b_field)

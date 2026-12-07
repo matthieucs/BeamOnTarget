@@ -541,7 +541,8 @@ class SimGUI(tk.Tk):
             variable=self.var_reactions_enabled, style="Card.TCheckbutton")
         self._reactions_check.pack(side="left", padx=(16, 0))
 
-        # Ray mode on an NVIDIA GPU (needs 'pip install warp-lang'; falls back to CPU)
+        # Optional: ray mode on an NVIDIA GPU (needs 'pip install warp-lang').
+        # Off by default; the CPU engine runs when this is off or the GPU cannot.
         self.var_gpu_ray = tk.BooleanVar(value=bool(self.cfg.get("GPU_RAY_TRACING", False)))
         self._gpu_check = ttk.Checkbutton(
             mode_frame, text="Use GPU (ray tracing)",
@@ -670,13 +671,15 @@ class SimGUI(tk.Tk):
             row=r, column=3, sticky="w", padx=(8, 0))
 
         r += 1
-        ttk.Label(em_card, text="dkd = field at mid-step (recommended). Fine region: steps touching this box "
-                                "use the fine step, e.g. around the RID (fine step 0 = off)",
+        ttk.Label(em_card, text="kd = field at step start (default); dkd = field at mid-step. Fine region: "
+                                "steps touching this box use the fine step, e.g. the RID and its edges (0 = off)",
                   style="Card.TLabel", foreground=self._colours["dim"]).grid(
             row=r, column=0, columnspan=4, sticky="w")
 
         r += 1
-        # Compiled per-particle EM engine (engine/em_fast.py; needs 'pip install numba')
+        # Optional EM engines, off by default (the standard engine runs, and also runs
+        # with a WARNING whenever one of these cannot). Compiled CPU engine:
+        # engine/em_fast.py, needs 'pip install numba'.
         self.var_em_fast = tk.BooleanVar(value=bool(self.cfg.get("EM_FAST_ENGINE", False)))
         ttk.Checkbutton(em_card, text="Fast EM engine (compiled, needs numba)",
                         variable=self.var_em_fast, style="Card.TCheckbutton").grid(

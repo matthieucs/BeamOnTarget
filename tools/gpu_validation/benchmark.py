@@ -20,8 +20,8 @@ GPU vs CPU next to the noise between two GPU runs; and how the noise falls
 when the GPU traces more particles.
 
 Usage (from the BeamOnTarget folder, in its environment):
-    python tools/gpu_validation/benchmark.py CONFIGURATION/ES_TEST_RUN.json
-    python tools/gpu_validation/benchmark.py CONFIGURATION/ES_TEST_RUN.json --beam div5_tilt0_oribend0 \\
+    python tools/gpu_validation/benchmark.py config_beamline_example.json
+    python tools/gpu_validation/benchmark.py config_beamline_example.json --beam example_bl_config \\
         --single-core --gpu-particles 4000000,10000000
 
 Options:
@@ -97,8 +97,7 @@ def _timing(log_path):
                 out[key] = float(val)
             except ValueError:
                 out[key] = val
-    out["hybrid"] = "Hybrid path" in text
-    out["gpu_fallback"] = "GPU ray tracing unavailable" in text
+    out["gpu_fallback"] = "Running the CPU engine instead" in text
     return out
 
 
@@ -191,7 +190,7 @@ def main(argv=None):
         row = {"engine": engine, "gpu": gpu, "cores": cores if not gpu else 0, "particles_per_beamlet": particles,
                "repeat": rep, "wall_s": wall, "ok": code == 0, "run_dir": os.path.join(out_dir, stem), **t}
         rows.append(row)
-        note = " (GPU NOT USED)" if t.get("gpu_fallback") else (" (hybrid path)" if t.get("hybrid") else "")
+        note = " (GPU NOT USED)" if t.get("gpu_fallback") else ""
         print(f" engine {t.get('engine_s', float('nan')):.1f} s, whole run {wall:.0f} s{note}"
               if code == 0 else f" FAILED, see {log}")
 
@@ -203,7 +202,7 @@ def main(argv=None):
 def _report(out_root, rows, stem, cfg_name, gpu_desc, cpu_desc, base_particles):
     ok = [r for r in rows if r["ok"]]
     keys = ["engine", "cores", "particles_per_beamlet", "repeat", "particles", "geometry_s", "prepare_s",
-            "engine_s", "output_s", "total_s", "wall_s", "engine_Mparticles_per_s", "hybrid", "gpu_fallback"]
+            "engine_s", "output_s", "total_s", "wall_s", "engine_Mparticles_per_s", "gpu_fallback"]
     with open(os.path.join(out_root, "benchmark_runs.csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=keys, extrasaction="ignore")
         w.writeheader()
@@ -313,7 +312,7 @@ def _report(out_root, rows, stem, cfg_name, gpu_desc, cpu_desc, base_particles):
                          "(the noise falls as 1/sqrt(particles); see the table above).")
             else:
                 L.append(f"The GPU is not faster than the {slow[0]['engine']} engine here; check the GPU line above "
-                         "and the logs for 'Hybrid path' or 'GPU ray tracing unavailable'.")
+                         "and the logs for a WARNING line.")
     with open(os.path.join(out_root, "benchmark.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(L) + "\n")
 

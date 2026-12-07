@@ -95,8 +95,8 @@ def _write_variant(raw, resolved, out_dir, beam_dir, new_engine, path, overrides
     cfg["EM_FAST_ENGINE"] = bool(new_engine)                  # used in EM mode
     cfg["EM_GPU_ENGINE"] = bool(new_engine) and EM_GPU        # EM mode, with --em-gpu
     cfg["RUN_VISUALIZATION_AFTER_SIM"] = False              # no windows during validation
-    # Not compared by this script, and impact records force the GPU engine onto
-    # its slower hybrid path: switch both off, for the new and the standard runs.
+    # Not compared by this script, and the GPU engine does not record impacts
+    # (it would run the CPU engine instead): switch both off, for every run.
     cfg["TRAJECTORY_EXPORT_ENABLED"] = False
     folders = {}
     for folder, settings in (cfg.get("GEOMETRY_FOLDERS") or {}).items():
@@ -125,34 +125,23 @@ def _run(config_path, log_path):
     return proc.returncode, time.perf_counter() - t0
 
 
+_ENGINE_NAMES = {"ray-gpu": "GPU", "ray-cpu": "CPU", "em-gpu": "GPU EM",
+                 "em-fast": "fast EM (CPU)", "em-standard": "standard EM (CPU)"}
+
+
 def _log_facts(log_path):
-    """Pull engine facts out of a run log."""
+    """Engine that actually ran (from the TIMING line), fallback warnings, tracing time."""
     facts = {"path": "", "engine_s": None, "fallback": ""}
     try:
         text = open(log_path, encoding="utf-8", errors="replace").read()
     except OSError:
         return facts
-    if "Initializing fast EM engine" in text:
-        facts["path"] = "fast EM (CPU)"
-    if "Initializing GPU EM engine" in text:
-        facts["path"] = "GPU EM"
-    m = re.search(r"GPU EM engine not used: (.*)", text)
+    m = re.search(r"TIMING beam=\S+ engine=(\S+)", text)
     if m:
-        facts["fallback"] = m.group(1).strip()
-        facts["path"] = "fast EM (GPU EM engine not used)"
-    m = re.search(r"Fast EM engine not used: (.*)", text)
-    if m:
-        facts["fallback"] = m.group(1).strip()
-        facts["path"] = "standard EM (fast engine not used)"
-    if "Full-GPU path" in text:
-        facts["path"] = "full GPU"
-    elif "Hybrid path" in text:
-        m = re.search(r"Hybrid path \(([^)]*)\)", text)
-        facts["path"] = f"hybrid ({m.group(1)})" if m else "hybrid"
-    m = re.search(r"GPU ray tracing unavailable: (.*)", text)
-    if m:
-        facts["fallback"] = m.group(1).strip()
-        facts["path"] = "CPU (GPU unavailable)"
+        facts["path"] = _ENGINE_NAMES.get(m.group(1), m.group(1))
+    warnings = re.findall(r"WARNING: (.*)", text)
+    if warnings:
+        facts["fallback"] = "; ".join(w.strip() for w in warnings)
     m = re.findall(r"Traced [\d,]+ particles in ([\d.]+) s", text)
     if m:
         facts["engine_s"] = sum(float(x) for x in m)
@@ -298,9 +287,13 @@ def main(argv=None):
     if not configs:
         ap.error("give at least one configuration file (or --configs-dir)")
 
-    from beamontarget.engine import engine_gpu, em_fast
+    from beamontarget.engine import engine_gpu
     gpu_ok, gpu_desc = engine_gpu.gpu_status()
-    fast_ok, fast_desc = em_fast.status()
+    try:
+        from beamontarget.engine import em_fast
+        fast_ok, fast_desc = em_fast.status()
+    except ImportError:
+        fast_ok, fast_desc = False, "no fast EM engine in this version"
     print(f"GPU (ray mode): {gpu_desc}")
     print(f"Fast EM engine: {fast_desc}")
     desc = f"ray mode: {gpu_desc}; EM mode: " + (f"GPU EM engine ({gpu_desc})" if EM_GPU else fast_desc)
