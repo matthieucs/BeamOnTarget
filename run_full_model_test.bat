@@ -13,7 +13,7 @@ REM    4. checks the GPU and Numba
 REM    5. takes the configuration (and DENSITY folder) from the original
 REM    6. VALIDATION: reruns every beam of that configuration twice on the
 REM       GPU EM engine, same settings as before, and compares with
-REM       OUTPUT_MF  ->  GPU_VALIDATION_<date>\report.md
+REM       OUTPUT_MF  ->  VALIDATION_<engine>_<date>\report.md
 REM    7. STEP STUDY: one beam file, converged reference vs your step
 REM       settings vs the new pusher  ->  EM_STEP_STUDY_<date>\report.md
 REM  The original folder is only read, never written.
@@ -24,7 +24,9 @@ set "ORIGINAL=D:\scharfm1\Documents\Giulio\4 - Exit Scraper\BeamOnTarget-main\Be
 set "CONFIG_NAME=ES_CONFIG_MF_WITH_REACTION.json"
 set "REF_DIR=%ORIGINAL%\OUTPUT_MF"
 REM 1 = also run the step study (part 7), 0 = validation only.
-set "STEP_STUDY=1"
+REM Engine to validate: gpu (GPU EM engine) or fast (compiled CPU engine).
+if not defined ENGINE set "ENGINE=gpu"
+if not defined STEP_STUDY set "STEP_STUDY=1"
 REM Particles per beamlet for the step study (empty = as in the config).
 set "STUDY_PARTICLES="
 REM 1 = run below normal priority, so other simulations are not slowed.
@@ -92,7 +94,7 @@ echo       OK
 
 REM ---- 4. Checks -----------------------------------------------------------
 echo [4/7] Checks
-"%PY%" -c "from beamontarget.engine import engine_gpu, em_fast; ok, d = engine_gpu.gpu_status(); okf, df = em_fast.status(); print('      GPU  :', d); print('      Numba:', df); raise SystemExit(0 if ok and okf else 4)"
+"%PY%" -c "import sys; from beamontarget.engine import engine_gpu, em_fast; ok, d = engine_gpu.gpu_status(); okf, df = em_fast.status(); print('      GPU  :', d); print('      Numba:', df); need = okf if sys.argv[1] == 'fast' else ok; raise SystemExit(0 if need else 4)" %ENGINE%
 if errorlevel 1 goto :engines_missing
 
 REM ---- 5. Inputs from the original -------------------------------------------
@@ -112,10 +114,10 @@ echo       DENSITY folder copied from the original.
 echo       Reference results: %REF_DIR%
 
 for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd_HHmmss"') do set "STAMP=%%i"
-set "OUT=%ROOT%\GPU_VALIDATION_%STAMP%"
+set "OUT=%ROOT%\VALIDATION_%ENGINE%_%STAMP%"
 set "STUDY=%ROOT%\EM_STEP_STUDY_%STAMP%"
 set "DRY=%TEMP%\bot_dryrun_%STAMP%.txt"
-"%PY%" tools\gpu_validation\validate_gpu.py --dry-run --only-with-ref --em-gpu --ref-dir "%REF_DIR%" "%CONFIG%" > "%DRY%" 2>&1
+"%PY%" tools\gpu_validation\validate_gpu.py --dry-run --only-with-ref --em-engine %ENGINE% --ref-dir "%REF_DIR%" "%CONFIG%" > "%DRY%" 2>&1
 type "%DRY%"
 findstr /C:"MISSING" "%DRY%" >nul
 if not errorlevel 1 goto :missing_refs
@@ -127,9 +129,9 @@ if "%LOW_PRIORITY%"=="1" set "PRIO=/BELOWNORMAL"
 
 REM ---- 6. Validation ---------------------------------------------------------
 echo.
-echo [6/7] Validation: every beam file with a result in OUTPUT_MF, twice on the GPU EM engine, compared with OUTPUT_MF
+echo [6/7] Validation: every beam file with a result in OUTPUT_MF, twice on the %ENGINE% EM engine, compared with OUTPUT_MF
 echo       Results: %OUT%
-start "" /B /WAIT %PRIO% "%PY%" tools\gpu_validation\validate_gpu.py --only-with-ref --em-gpu --ref-dir "%REF_DIR%" --out "%OUT%" "%CONFIG%"
+start "" /B /WAIT %PRIO% "%PY%" tools\gpu_validation\validate_gpu.py --only-with-ref --em-engine %ENGINE% --ref-dir "%REF_DIR%" --out "%OUT%" "%CONFIG%"
 if not exist "%OUT%\report.md" goto :no_report
 start "" notepad "%OUT%\report.md"
 
@@ -190,7 +192,7 @@ goto :fail
 echo ERROR: pip could not install warp-lang / numba. Read its messages above.
 goto :fail
 :engines_missing
-echo ERROR: the GPU or Numba is not usable (see the two lines above).
+echo ERROR: the %ENGINE% engine is not usable (see the two lines above).
 goto :fail
 :no_config
 echo ERROR: %ORIGINAL%\CONFIGURATION\%CONFIG_NAME% not found. Check CONFIG_NAME at the top of this file.
