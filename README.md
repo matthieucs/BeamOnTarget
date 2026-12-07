@@ -316,6 +316,61 @@ is the noise baseline); `tools/gpu_validation/benchmark.py`
 (`run_benchmark.bat`) times the GPU and CPU engines on one case. Every run
 prints `TIMING` lines with the time of each phase.
 
+## Faster EM mode (optional)
+
+Two optional engines for `TRACKING_MODE: "em_track_then_bvh"` sit beside the
+standard EM engine, which is unchanged and stays the default. Each runs the
+standard engine instead, with a `WARNING` line saying why, whenever it cannot
+run (package or GPU missing, impact records requested, a 3D grid field file,
+non-`GaussianTwissBeam` sources for the GPU, or any failure during the run).
+
+| Option (GUI / config key) | Needs | What it does |
+|---|---|---|
+| *Fast EM engine* / `"EM_FAST_ENGINE": true` | `pip install -e .[fast]` (numba) | Compiled per-particle push with fields and beam-gas reactions, in cache-sized chunks on `NUM_CPU_CORES` threads; Embree for the hits. |
+| *GPU EM engine* / `"EM_GPU_ENGINE": true` | NVIDIA GPU, `pip install -e .[gpu]` | One GPU thread per particle: sampling, fields (line profiles, RID), reactions, mesh hits and power sums on the GPU. |
+
+Both read the fields, cross-sections and gas density from the same tables
+(`engine/em_tables.py`) and follow the standard engine step for step (jitter,
+step limits, Boris push, at most one reaction per step with the step cut at
+the reaction point). The standard engine also gains a memory check: it runs
+as many batches at once as `NUM_CPU_CORES` and the free RAM allow.
+
+On a full neutral-beam model (magnetic field profiles, RID electric field,
+beam-gas reactions; 128 million particles, NVIDIA RTX A4000) the GPU EM engine
+agreed with the standard engine within noise on both scenarios tested: 0.02 %
+on the two components taking 99.5 % of the power, and cell by cell. A run took
+2.5 min against about 2 h on 8 threads.
+
+### Pusher and step length (optional settings)
+
+`EM_PUSHER` chooses how the field enters a step: `"kd"` (default, the
+original scheme) reads it at the step start, then moves the particle a full
+step; `"dkd"` (drift-kick-drift) moves half a step, kicks with the field
+there, then moves the other half. With steps of random length (the ±10 %
+jitter), `"kd"` is first order in the step length; `"dkd"` is second order in
+smooth fields, at the same cost per step, and first order where the field
+jumps (the RID edges) and on steps cut by a reaction.
+
+`EM_FINE_REGION_MIN_CORNER_M` / `EM_FINE_REGION_MAX_CORNER_M` /
+`EM_FINE_STEP_LENGTH_M` give a box in which steps are short: any step whose
+straight path touches the box uses the fine step. Use it around the RID,
+with a margin that covers its edges. The adaptive limits
+`EM_MAX_DEFLECTION_PER_STEP_DEG` and `EM_MAX_REACTION_PROB_PER_STEP` read the
+field at the step start, so they do not shorten a long step that starts just
+outside a strong-field region; the fine-step region does. Hits are found on
+each step's straight chord, so with long, strongly bent steps a grazing hit on
+an edge can move by the chord's sag.
+
+On the beamline example with a 20 kV RID field and test magnetic profiles,
+against a converged reference (`"dkd"`, 0.0125–0.025 m), as power-weighted
+RMS deviation over the components (reference noise 0.08 %): `"kd"` at 0.1 m
+1.9 % (3–5 % on some RID panels); `"dkd"` at 0.1 m 0.1–0.3 %; `"dkd"` at
+0.5 m with a 0.05 m step around the RID 0.2–0.3 %, about twice as fast as
+0.1 m. These numbers depend on the fields: `tools/gpu_validation/em_step_study.py`
+(Windows: `run_em_step_study.bat`) measures them on your own case.
+
+`tests/test_em_engines.py` compares the three EM engines on generated meshes.
+
 ---
 
 ## Command-Line Usage
