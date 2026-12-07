@@ -26,8 +26,8 @@ particle for its whole life:
 Nothing per particle is stored or copied back; positions and velocities are
 double precision, the mesh query single precision (as in Embree).
 
-The physics is the same as engine.run_simulation_em_track_then_bvh and
-em_fast.run_simulation_em_fast, read from the same tables (em_tables.py).
+The physics is the same as engine.run_simulation_em_track_then_bvh, read
+from tables (em_tables.py).
 Random streams differ, so results agree within Monte Carlo noise. Random
 numbers are counter-based (engine_gpu.define_rng): one stream per global
 particle index, from one 64-bit run seed drawn from numpy's global generator.
@@ -43,9 +43,11 @@ missing, sources are not GaussianTwissBeam, impact records are on, a field or
 reaction model has no table form (e.g. 3D grid field files), or anything fails
 on the GPU (compilation, GPU memory, a driver reset). Trajectory export comes
 from a small separate sample, selected as the standard engine selects it and
-traced by the fast CPU engine (needs numba).
+traced by the standard engine.
 """
+import contextlib
 import copy
+import io
 import math
 import time
 
@@ -520,7 +522,7 @@ def _run_gpu(scene_mesh, face_offsets, face_counts, particle_sources_list, depos
     max_defl = np.deg2rad(float(em_max_deflection_per_step_deg)) if em_max_deflection_per_step_deg else -1.0
     p_max = float(em_max_reaction_prob_per_step) if em_max_reaction_prob_per_step else -1.0
     log_keep = -math.log1p(-p_max) if 0.0 < p_max < 1.0 else -1.0
-    from beamontarget.engine.em_fast import pusher_options
+    from beamontarget.engine.em_tables import pusher_options
     dkd, fine = pusher_options(args["em_pusher"], args["em_fine_region_min_m"],
                                args["em_fine_region_max_m"], args["em_fine_step_length_m"])
     use_bb = bounding_box_min_corner_m is not None and bounding_box_max_corner_m is not None
@@ -621,26 +623,30 @@ def _run_gpu(scene_mesh, face_offsets, face_counts, particle_sources_list, depos
 
 
 def _export_trajectories(scene_mesh, face_offsets, face_counts, sources, deposition_model, args):
-    """~TRAJECTORY_EXPORT_MAX_PARTICLES tracks from a small separate sample (fast CPU engine)."""
+    """~TRAJECTORY_EXPORT_MAX_PARTICLES tracks from a small separate sample.
+
+    The kernel keeps no per-particle data, so the particles the standard engine
+    would record (the first ones of each beam origin, in source order;
+    engine_gpu.trajectory_sample_plan) are traced again by the standard EM
+    engine itself, which writes trajectories.vtp. Their power is not added.
+    """
     try:
-        from beamontarget.engine import em_fast
-        ok, desc = em_fast.status()
-        if not ok:
-            print(f"  - Trajectory export skipped: {desc}.")
-            return
         t0 = time.perf_counter()
-        # The particles the standard engine would record: the first ones of each
-        # beam origin, in source order (engine_gpu.trajectory_sample_plan).
         small = []
         for pos, n in engine_gpu.trajectory_sample_plan(sources, args["trajectory_export_max_particles"]):
             c = copy.copy(sources[pos])
             c.num_particles = n
             small.append(c)
+        if not small:
+            return
         kw = dict(args)
         kw["num_cpu_cores"] = 1
-        em_fast.run_simulation_em_fast(scene_mesh, face_offsets, face_counts, small, deposition_model,
-                                       _quiet=True, **kw)
-        print(f"  - Trajectory export: tracks from a separate sample of {sum(c.num_particles for c in small):,} "
-              f"particles ({time.perf_counter() - t0:.1f} s; not added to the deposited power)")
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            std_engine.run_simulation_em_track_then_bvh(scene_mesh, face_offsets, face_counts, small,
+                                                        deposition_model, **kw)
+        print(f"  - Trajectory export: tracks of {sum(c.num_particles for c in small):,} particles selected "
+              f"as in the standard engine, traced by it ({time.perf_counter() - t0:.1f} s; "
+              "not added to the deposited power)")
     except Exception as exc:  # never lose a finished run over the trajectory sample
-        print(f"  - Trajectory export failed: {exc}")
+        print(f"  - WARNING: trajectory export failed: {exc}")

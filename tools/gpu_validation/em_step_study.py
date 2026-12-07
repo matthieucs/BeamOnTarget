@@ -23,11 +23,11 @@ results is touched.
 Usage (from the BeamOnTarget folder, in its Python environment):
 
     python tools/gpu_validation/em_step_study.py CONFIGURATION/case.json
-    python tools/gpu_validation/em_step_study.py CONFIGURATION/case.json --beam BL_A --engine fast
+    python tools/gpu_validation/em_step_study.py CONFIGURATION/case.json --beam BL_A --engine standard
 
 Options:
     --beam TEXT        beam file whose name contains TEXT (default: the first one)
-    --engine E         gpu (default when a CUDA GPU is found) or fast
+    --engine E         gpu (default when usable), fast (if this version has it) or standard
     --particles N      override NUM_PARTICLES_PER_BEAMLET for every run
     --ref-step S       reference step [m]
     --coarse-step S    coarse step for dkd+fine [m] (default 0.5)
@@ -79,7 +79,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("config")
     ap.add_argument("--beam", default="")
-    ap.add_argument("--engine", choices=["gpu", "fast"], default=None)
+    ap.add_argument("--engine", choices=["gpu", "fast", "standard"], default=None)
     ap.add_argument("--particles", type=int, default=None)
     ap.add_argument("--ref-step", type=float, default=None)
     ap.add_argument("--coarse-step", type=float, default=0.5)
@@ -95,15 +95,23 @@ def main(argv=None):
     from beamontarget import config
     if res["TRACKING_MODE"] == "ray":
         sys.exit("This study is for EM-mode configurations (TRACKING_MODE em_track_then_bvh).")
-    from beamontarget.engine import engine_gpu, em_fast
-    gpu_ok, gpu_desc = engine_gpu.gpu_status()
-    fast_ok, fast_desc = em_fast.status()
-    engine = args.engine or ("gpu" if gpu_ok else "fast")
+    from beamontarget.engine import engine_gpu
+    try:
+        from beamontarget.engine import em_gpu  # noqa: F401
+        gpu_ok, gpu_desc = engine_gpu.gpu_status()
+    except ImportError:
+        gpu_ok, gpu_desc = False, "no GPU EM engine in this version"
+    try:
+        from beamontarget.engine import em_fast
+        fast_ok, fast_desc = em_fast.status()
+    except ImportError:
+        fast_ok, fast_desc = False, "no fast EM engine in this version"
+    engine = args.engine or ("gpu" if gpu_ok else "standard")
     if engine == "gpu" and not gpu_ok:
         sys.exit(f"--engine gpu: {gpu_desc}")
-    if not fast_ok:
-        sys.exit(f"The fast EM engine is needed: {fast_desc}")
-    print(f"Engine: {engine} ({gpu_desc if engine == 'gpu' else fast_desc})")
+    if engine == "fast" and not fast_ok:
+        sys.exit(f"--engine fast: {fast_desc}")
+    print(f"Engine: {engine}" + {"gpu": f" ({gpu_desc})", "fast": f" ({fast_desc})"}.get(engine, ""))
 
     step = float(config.EM_STEP_LENGTH_M)
     max_steps = int(config.EM_MAX_STEPS)
@@ -121,7 +129,7 @@ def main(argv=None):
     beam = beams[0]
     stem = os.path.splitext(os.path.basename(beam))[0]
 
-    common = {"EM_FAST_ENGINE": True, "EM_GPU_ENGINE": engine == "gpu",
+    common = {"EM_FAST_ENGINE": engine == "fast", "EM_GPU_ENGINE": engine == "gpu",
               "EM_MAX_DEFLECTION_PER_STEP_DEG": 0, "EM_MAX_REACTION_PROB_PER_STEP": 0}
     if args.particles:
         common["NUM_PARTICLES_PER_BEAMLET"] = int(args.particles)

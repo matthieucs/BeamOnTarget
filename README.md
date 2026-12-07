@@ -316,23 +316,23 @@ is the noise baseline); `tools/gpu_validation/benchmark.py`
 (`run_benchmark.bat`) times the GPU and CPU engines on one case. Every run
 prints `TIMING` lines with the time of each phase.
 
-## Faster EM mode (optional)
+## GPU EM engine (optional)
 
-Two optional engines for `TRACKING_MODE: "em_track_then_bvh"` sit beside the
-standard EM engine, which is unchanged and stays the default. Each runs the
+An optional GPU engine for `TRACKING_MODE: "em_track_then_bvh"` sits beside
+the standard EM engine, which is unchanged and stays the default. It runs the
 standard engine instead, with a `WARNING` line saying why, whenever it cannot
-run (package or GPU missing, impact records requested, a 3D grid field file,
-non-`GaussianTwissBeam` sources for the GPU, or any failure during the run).
+run (Warp or the GPU missing, impact records requested, a 3D grid field file,
+non-`GaussianTwissBeam` sources, or any failure during the run).
 
-| Option (GUI / config key) | Needs | What it does |
+| Option (GUI / config key) | Needs | Default |
 |---|---|---|
-| *Fast EM engine* / `"EM_FAST_ENGINE": true` | `pip install -e .[fast]` (numba) | Compiled per-particle push with fields and beam-gas reactions, in cache-sized chunks on `NUM_CPU_CORES` threads; Embree for the hits. |
-| *GPU EM engine* / `"EM_GPU_ENGINE": true` | NVIDIA GPU, `pip install -e .[gpu]` | One GPU thread per particle: sampling, fields (line profiles, RID), reactions, mesh hits and power sums on the GPU. |
+| *GPU EM engine* / `"EM_GPU_ENGINE": true` | NVIDIA GPU, `pip install -e .[gpu]` | off |
 
-Both read the fields, cross-sections and gas density from the same tables
-(`engine/em_tables.py`) and follow the standard engine step for step (jitter,
-step limits, Boris push, at most one reaction per step with the step cut at
-the reaction point). The standard engine also gains a memory check: it runs
+One GPU thread per particle covers sampling, fields (line profiles, RID),
+beam-gas reactions, mesh hits and power sums. It reads the fields,
+cross-sections and gas density from tables (`engine/em_tables.py`) and
+follows the standard engine step for step (jitter, step limits, Boris push,
+at most one reaction per step with the step cut at the reaction point). The standard engine also gains a memory check: it runs
 as many batches at once as `NUM_CPU_CORES` and the free RAM allow.
 
 On a full neutral-beam model (magnetic field profiles, RID electric field,
@@ -369,7 +369,19 @@ RMS deviation over the components (reference noise 0.08 %): `"kd"` at 0.1 m
 0.1 m. These numbers depend on the fields: `tools/gpu_validation/em_step_study.py`
 (Windows: `run_em_step_study.bat`) measures them on your own case.
 
-`tests/test_em_engines.py` compares the three EM engines on generated meshes.
+`tests/test_em_engines.py` compares the standard and GPU EM engines on generated meshes.
+
+### Fast CPU EM engine (optional)
+
+For machines without an NVIDIA GPU, `"EM_FAST_ENGINE": true` (GUI: *Fast EM
+engine*; needs `pip install -e .[fast]`, numba) runs a compiled per-particle
+push of the same tables, with Embree for the hits, in cache-sized chunks on
+`NUM_CPU_CORES` threads. Off by default; it runs the standard engine instead,
+with a `WARNING`, whenever it cannot (numba missing, impact records, 3D grid
+fields, a failed run). If both optional EM engines are on, the GPU one is
+used. On the beamline example with fields and reactions it ran about 2.8x
+faster than the standard engine on the same 2 threads, with results within
+noise (`tests/test_em_fast.py`).
 
 ---
 

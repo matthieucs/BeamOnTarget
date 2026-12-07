@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 #
 # This file is part of BeamOnTarget. See LICENSE (GNU LGPL v3) and GPLv3.txt.
-"""Standard vs fast vs GPU EM engines on generated meshes.
+"""Standard vs GPU EM engine on generated meshes.
 
 The GPU kernels run on Warp's CPU device (BEAMONTARGET_WARP_DEVICE=cpu), so no
-GPU is needed. Tests that need numba or warp-lang are skipped without them.
+GPU is needed. Tests that need warp-lang are skipped without it.
 """
 import os
 
@@ -71,18 +71,6 @@ def reference():
     return _run(std_engine.run_simulation_em_track_then_bvh)
 
 
-def test_fast_engine_matches_standard(reference):
-    em_fast = pytest.importorskip("beamontarget.engine.em_fast")
-    if not em_fast.status()[0]:
-        pytest.skip(em_fast.status()[1])
-    obj, spc = _run(em_fast.run_simulation_em_fast)
-    assert engine_used.label("x") == "em-fast"
-    total = E0 * 1.0
-    _assert_close(reference[0], obj, total, N)
-    _assert_close(reference[1], spc, total, N)
-    assert spc[2] > 0 and spc[1] > 0            # reactions happened, ions and neutrals land
-
-
 def test_gpu_engine_matches_standard(reference):
     pytest.importorskip("warp")
     from beamontarget.engine import em_gpu, engine_gpu
@@ -124,33 +112,28 @@ def test_gpu_random_streams_do_not_depend_on_launch_size(monkeypatch):
 
 
 def test_max_distance_zero_behaves_like_standard():
-    """EM_MAX_DISTANCE_M = 0 stops every particle after its first step, in every engine."""
+    """EM_MAX_DISTANCE_M = 0 stops every particle after its first step, as in the standard engine."""
     ref, _ = _run(std_engine.run_simulation_em_track_then_bvh, em_max_distance_m=0.0)
-    em_fast = pytest.importorskip("beamontarget.engine.em_fast")
-    if em_fast.status()[0]:
-        fast, _ = _run(em_fast.run_simulation_em_fast, em_max_distance_m=0.0)
-        np.testing.assert_array_equal(fast, ref)          # nothing reaches the geometry
-    try:
-        from beamontarget.engine import em_gpu, engine_gpu
-        gpu_ok = engine_gpu.gpu_status()[0]
-    except ImportError:
-        gpu_ok = False
-    if gpu_ok:
-        gpu, _ = _run(em_gpu.run_simulation_em_gpu, em_max_distance_m=0.0)
-        np.testing.assert_array_equal(gpu, ref)
     assert np.all(ref == 0.0)
+    pytest.importorskip("warp")
+    from beamontarget.engine import em_gpu, engine_gpu
+    if not engine_gpu.gpu_status()[0]:
+        pytest.skip("no Warp device")
+    gpu, _ = _run(em_gpu.run_simulation_em_gpu, em_max_distance_m=0.0)
+    np.testing.assert_array_equal(gpu, ref)
 
 
 def test_unsupported_case_falls_back_to_standard_engine_with_warning(capsys):
-    """Impact records: the optional engines run the unchanged standard engine instead."""
-    em_fast = pytest.importorskip("beamontarget.engine.em_fast")
+    """Impact records: the GPU engine runs the unchanged standard engine instead."""
+    pytest.importorskip("warp")
+    from beamontarget.engine import em_gpu
     scene, off, cnt = _scene()
     small = _sources(n=2_000)
     common = dict(em_step_length_m=0.05, em_max_steps=500, external_field_cfg=FIELD,
                   save_impact_flags=[True, False, False], max_impact_records=[10, None, None])
     np.random.seed(5)
-    a, _, _ = em_fast.run_simulation_em_fast(scene, off, cnt, small, lambda e: np.ones_like(e),
-                                             20_000, 1, **common)
+    a, _, _ = em_gpu.run_simulation_em_gpu(scene, off, cnt, small, lambda e: np.ones_like(e),
+                                           20_000, 1, **common)
     np.random.seed(5)
     b, _, _ = std_engine.run_simulation_em_track_then_bvh(scene, off, cnt, small,
                                                           lambda e: np.ones_like(e), 20_000, 1, **common)

@@ -5,7 +5,7 @@
 """
 Flat tables of the EM physics, shared by the compiled engines.
 
-The fast CPU engine (em_fast.py, Numba) and the GPU engine (em_gpu.py, Warp)
+The optional compiled EM engines (em_gpu.py, Warp; em_fast.py, Numba)
 cannot call the Python field and reaction models inside their compiled
 loops. These helpers build the models exactly as the standard engine does
 (create_field_provider, create_reaction_model) and turn them into plain
@@ -171,3 +171,18 @@ def reaction_tables(reaction_model_cfg, sources):
     return ReactionTables(True, xs_mode, log10_e0, dlog10, xs_table, xs_const, 0,
                           float(model.background_density_m3), np.zeros(2), np.zeros(2),
                           np.array([1.0, 0.0, 0.0]))
+
+
+def pusher_options(em_pusher, em_fine_region_min_m, em_fine_region_max_m, em_fine_step_length_m):
+    """(dkd flag, fine-region array [on, xmin, ymin, zmin, xmax, ymax, zmax, step])."""
+    pusher = (em_pusher or "kd").lower()
+    if pusher not in ("kd", "dkd"):
+        raise ValueError(f"EM_PUSHER must be 'kd' or 'dkd', got {em_pusher!r}")
+    fine = np.zeros(8)
+    if em_fine_step_length_m and em_fine_region_min_m is not None and em_fine_region_max_m is not None:
+        a = np.asarray(em_fine_region_min_m, np.float64); b = np.asarray(em_fine_region_max_m, np.float64)
+        fine[0] = 1.0
+        fine[1:4] = np.minimum(a, b)
+        fine[4:7] = np.maximum(a, b)
+        fine[7] = float(em_fine_step_length_m)
+    return pusher == "dkd", fine

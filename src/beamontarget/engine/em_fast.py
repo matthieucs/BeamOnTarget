@@ -55,6 +55,7 @@ from tqdm import tqdm
 
 from beamontarget.engine import engine as std_engine
 from beamontarget.engine import engine_used
+from beamontarget.engine.em_tables import pusher_options  # noqa: F401  (also used by em_gpu)
 from beamontarget.engine.em_tables import field_tables, reaction_tables
 from beamontarget.interactions.em_tracker_v2 import SEGMENT_DTYPE
 
@@ -381,21 +382,6 @@ def step_limits(em_min_steps_per_gyro_orbit, em_max_deflection_per_step_deg, em_
 # ---------------------------------------------------------------------------
 # Engine (same signature and return value as run_simulation_em_track_then_bvh)
 # ---------------------------------------------------------------------------
-
-def pusher_options(em_pusher, em_fine_region_min_m, em_fine_region_max_m, em_fine_step_length_m):
-    """(dkd flag, fine-region array [on, xmin, ymin, zmin, xmax, ymax, zmax, step])."""
-    pusher = (em_pusher or "kd").lower()
-    if pusher not in ("kd", "dkd"):
-        raise ValueError(f"EM_PUSHER must be 'kd' or 'dkd', got {em_pusher!r}")
-    fine = np.zeros(8)
-    if em_fine_step_length_m and em_fine_region_min_m is not None and em_fine_region_max_m is not None:
-        a = np.asarray(em_fine_region_min_m, np.float64); b = np.asarray(em_fine_region_max_m, np.float64)
-        fine[0] = 1.0
-        fine[1:4] = np.minimum(a, b)
-        fine[4:7] = np.maximum(a, b)
-        fine[7] = float(em_fine_step_length_m)
-    return pusher == "dkd", fine
-
 
 def run_simulation_em_fast(scene_mesh, face_offsets, face_counts, particle_sources_list,
                            deposition_model, particle_batch_size, num_cpu_cores,

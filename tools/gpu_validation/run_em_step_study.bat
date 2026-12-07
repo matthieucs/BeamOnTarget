@@ -16,7 +16,7 @@ REM An EM-mode configuration, relative to the copy.
 set "CONFIG=config_beamline_example.json"
 REM The beam file to use: part of its name (empty = the first one).
 set "BEAM="
-REM gpu or fast (fast = compiled CPU engine)
+REM gpu, fast (compiled CPU engine, if present) or standard
 set "ENGINE=gpu"
 REM Particles per beamlet for every run (empty = as in the config).
 REM 1000000 or more gives a noise well below 0.5 %.
