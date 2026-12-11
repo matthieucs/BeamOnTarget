@@ -126,6 +126,10 @@ def _apply(d):
 
     g["PROJECT_FOLDER"]            = d.get("PROJECT_FOLDER", _CONFIG_DIR)
     g["NUM_CPU_CORES"]              = d.get("NUM_CPU_CORES", 1)
+    # With TRACKING_MODE "em_track_then_bvh" and EM_GPU_ENGINE: objects of folders
+    # with "is_diagnostic": true become pass-through recording surfaces (no power,
+    # crossings written to crossing_data_<object>.csv). Off: is_diagnostic only
+    # changes the setup-plot opacity, as before. See docs/impact_and_crossing_records.md.
     g["ENABLE_DIAGNOSTIC_SURFACES"] = d.get("ENABLE_DIAGNOSTIC_SURFACES", False)
     g["GEOMETRY_CACHE_DIR"]         = d.get("GEOMETRY_CACHE_DIR", "geometry_cache")
     g["GEOMETRY_FOLDERS"]           = d.get("GEOMETRY_FOLDERS", {})

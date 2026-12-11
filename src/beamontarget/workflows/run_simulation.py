@@ -108,6 +108,13 @@ def run_full_simulation(grouped_meshes, particle_source_file, output_subfolder):
         # cannot build an intersector from. Give them a valid empty mesh.
         scene_mesh = trimesh.Trimesh()
     face_offsets = np.cumsum([0] + face_counts[:-1])
+    # Pass-through (transparent, recording) objects: is_diagnostic on the folder
+    # AND ENABLE_DIAGNOSTIC_SURFACES, GPU EM engine only. Off unless both are set.
+    diagnostics_on = bool(getattr(config, "ENABLE_DIAGNOSTIC_SURFACES", False))
+    pass_through_flags = [bool(f) and diagnostics_on for f in is_diagnostic_flags_per_mesh]
+    pass_through_warning = ("WARNING: pass-through diagnostic objects (is_diagnostic + "
+                            "ENABLE_DIAGNOSTIC_SURFACES) need TRACKING_MODE 'em_track_then_bvh' with "
+                            "EM_GPU_ENGINE; with this engine they absorb particles like any other object.")
 
     # Load Particle Sources from the SPECIFIED file
     if particle_source_file:
@@ -157,6 +164,8 @@ def run_full_simulation(grouped_meshes, particle_source_file, output_subfolder):
             **trajectory_kwargs,
         )
         per_species_power = {}  # not available in ray mode
+        if any(pass_through_flags):
+            print(pass_through_warning)
     elif tracking_mode == "em_track_then_bvh":
         reaction_model_cfg = dict(config.REACTION_MODEL or {})
         reaction_model_cfg.setdefault(
@@ -173,14 +182,19 @@ def run_full_simulation(grouped_meshes, particle_source_file, output_subfolder):
             em_step_length_m=config.EM_STEP_LENGTH_M,
         )
         em_engine = engine.run_simulation_em_track_then_bvh
+        extra_kwargs = {}
         # Optional engines; each runs the standard engine above itself (with a
         # WARNING in the log) whenever it cannot run.
         if getattr(config, "EM_GPU_ENGINE", False):
             from beamontarget.engine import em_gpu
             em_engine = em_gpu.run_simulation_em_gpu
+            if any(pass_through_flags):
+                extra_kwargs["diagnostic_flags"] = pass_through_flags
         elif getattr(config, "EM_FAST_ENGINE", False):
             from beamontarget.engine import em_fast
             em_engine = em_fast.run_simulation_em_fast
+        if any(pass_through_flags) and not extra_kwargs:
+            print(pass_through_warning)
         deposited_power, impact_data, per_species_power = em_engine(
             scene_mesh,
             face_offsets,
@@ -208,6 +222,7 @@ def run_full_simulation(grouped_meshes, particle_source_file, output_subfolder):
             em_fine_region_max_m=getattr(config, "EM_FINE_REGION_MAX_CORNER_M", None),
             em_fine_step_length_m=getattr(config, "EM_FINE_STEP_LENGTH_M", 0) or None,
             **trajectory_kwargs,
+            **extra_kwargs,
         )
     else:
         raise ValueError(
@@ -234,6 +249,8 @@ def run_full_simulation(grouped_meshes, particle_source_file, output_subfolder):
     # --- Save per-particle impact data if requested ---
     if any(save_impact_flags_per_mesh):
         output.save_impact_data_csv(impact_data, object_names, save_impact_flags_per_mesh, output_dir_for_run)
+    if any(pass_through_flags):
+        output.save_crossing_data_csv(impact_data, object_names, pass_through_flags, output_dir_for_run)
 
     # Automatic visualization is not supported in this memory-safe workflow
     if config.RUN_VISUALIZATION_AFTER_SIM:
