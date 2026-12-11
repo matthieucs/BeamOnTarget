@@ -123,12 +123,17 @@ def test_max_distance_zero_behaves_like_standard():
     np.testing.assert_array_equal(gpu, ref)
 
 
+class _OtherBeam(GaussianTwissBeam):
+    """A source type the GPU engine does not sample itself."""
+
+
 def test_unsupported_case_falls_back_to_standard_engine_with_warning(capsys):
-    """Impact records: the GPU engine runs the unchanged standard engine instead."""
+    """Sources other than GaussianTwissBeam: the GPU engine runs the unchanged standard engine."""
     pytest.importorskip("warp")
     from beamontarget.engine import em_gpu
     scene, off, cnt = _scene()
     small = _sources(n=2_000)
+    small[0].__class__ = _OtherBeam
     common = dict(em_step_length_m=0.05, em_max_steps=500, external_field_cfg=FIELD,
                   save_impact_flags=[True, False, False], max_impact_records=[10, None, None])
     np.random.seed(5)

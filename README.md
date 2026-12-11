@@ -321,8 +321,12 @@ prints `TIMING` lines with the time of each phase.
 An optional GPU engine for `TRACKING_MODE: "em_track_then_bvh"` sits beside
 the standard EM engine, which is unchanged and stays the default. It runs the
 standard engine instead, with a `WARNING` line saying why, whenever it cannot
-run (Warp or the GPU missing, impact records requested, a 3D grid field file,
-non-`GaussianTwissBeam` sources, or any failure during the run).
+run (Warp or the GPU missing, a 3D grid field file, non-`GaussianTwissBeam`
+sources, or any failure during the run). It records impacts
+(`save_impact_data`) itself, and can make objects transparent recording planes
+(`is_diagnostic` + `ENABLE_DIAGNOSTIC_SURFACES`), and replay the full paths
+of the particles that end on chosen objects (`save_paths_of_hits`): see
+[docs/impact_and_crossing_records.md](docs/impact_and_crossing_records.md).
 
 | Option (GUI / config key) | Needs | Default |
 |---|---|---|

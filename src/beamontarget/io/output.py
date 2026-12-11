@@ -235,12 +235,45 @@ def save_detailed_reports(original_meshes, deposited_power, object_names, save_f
     print("Detailed report generation complete.")
 
 
+IMPACT_COLUMNS = ['source_index', 'mass_kg', 'charge_state', 'pos_x', 'pos_y', 'pos_z',
+                  'dir_x', 'dir_y', 'dir_z', 'kinetic_energy_eV', 'current_A']
+# Records from the GPU EM engine carry one more field: the particle's global
+# index in the run, the same on every object (to match crossings and impacts).
+PARTICLE_ID_COLUMN = 'particle_id'
+
+
+def _record_columns(records):
+    if records and len(records[0]) == len(IMPACT_COLUMNS) + 1:
+        return IMPACT_COLUMNS + [PARTICLE_ID_COLUMN]
+    return list(IMPACT_COLUMNS)
+
+
+def _write_records_csv(csv_path, header_lines, records, object_name=None):
+    with open(csv_path, 'w') as f:
+        for line in header_lines:
+            f.write(line + "\n")
+    columns = _record_columns(records)
+    if records:
+        df = pd.DataFrame(records, columns=columns)
+        df['source_index'] = df['source_index'].astype(int)
+        df['charge_state'] = df['charge_state'].astype(int)
+        if PARTICLE_ID_COLUMN in df.columns:
+            df[PARTICLE_ID_COLUMN] = df[PARTICLE_ID_COLUMN].astype(np.int64)
+    else:
+        # Write header-only CSV so downstream tools see the columns
+        df = pd.DataFrame(columns=columns)
+    if object_name is not None:
+        df.insert(0, 'object_name', object_name)
+    df.to_csv(csv_path, index=False, mode='a')
+
+
 def save_impact_data_csv(impact_data, object_names, save_impact_flags, output_directory):
     """
     Saves per-particle impact data as CSV files for objects flagged with save_impact_data=True.
 
     Each CSV contains columns: source_index, mass_kg, charge_state, pos_x, pos_y, pos_z,
-                                dir_x, dir_y, dir_z, kinetic_energy_eV, current_A.
+                                dir_x, dir_y, dir_z, kinetic_energy_eV, current_A
+    (plus particle_id when the records come from the GPU EM engine).
     A header comment records the total number of impacts and how many were stored.
 
     Args:
@@ -267,30 +300,86 @@ def save_impact_data_csv(impact_data, object_names, save_impact_flags, output_di
         sanitized_name = os.path.splitext(name)[0]
         csv_path = os.path.join(output_directory, f"impact_data_{sanitized_name}.csv")
 
-        columns = ['source_index', 'mass_kg', 'charge_state', 'pos_x', 'pos_y', 'pos_z',
-                    'dir_x', 'dir_y', 'dir_z', 'kinetic_energy_eV', 'current_A']
-
-        with open(csv_path, 'w') as f:
-            f.write(f"# Impact data for: {name}\n")
-            f.write(f"# Total particle impacts: {total_hits}\n")
-            f.write(f"# Stored impact records:  {stored_hits}\n")
-            if total_hits > 0:
-                f.write(f"# Fraction stored: {stored_hits / total_hits:.4f}\n")
-            else:
-                f.write(f"# Fraction stored: N/A (no impacts)\n")
-
-        if records:
-            df = pd.DataFrame(records, columns=columns)
-            df['source_index'] = df['source_index'].astype(int)
-            df['charge_state'] = df['charge_state'].astype(int)
-            df.to_csv(csv_path, index=False, mode='a')
+        header = [f"# Impact data for: {name}",
+                  f"# Total particle impacts: {total_hits}",
+                  f"# Stored impact records:  {stored_hits}"]
+        if total_hits > 0:
+            header.append(f"# Fraction stored: {stored_hits / total_hits:.4f}")
         else:
-            # Write header-only CSV so downstream tools see the columns
-            pd.DataFrame(columns=columns).to_csv(csv_path, index=False, mode='a')
+            header.append(f"# Fraction stored: N/A (no impacts)")
+        _write_records_csv(csv_path, header, records)
 
         print(f"  - {name}: {stored_hits}/{total_hits} impacts saved to '{csv_path}'")
 
     print("Impact data export complete.")
+
+
+def save_crossing_data_csv(impact_data, object_names, pass_through_flags, output_directory):
+    """
+    Saves the recorded crossings of pass-through (diagnostic) objects, GPU EM engine only:
+    one file crossing_data_<object>.csv per object, columns object_name, then the
+    impact-data columns (position and unit direction at the crossing, charge state and
+    kinetic energy while crossing) and particle_id. One row per crossing: a particle
+    crossing a closed surface, or the same plane twice, has several rows.
+    """
+    if not any(pass_through_flags):
+        return
+    os.makedirs(output_directory, exist_ok=True)
+    print(f"\nSaving crossing data CSV files to '{output_directory}'...")
+    for i, name in enumerate(object_names):
+        if not pass_through_flags[i]:
+            continue
+        c = impact_data[i].get('crossings') if i < len(impact_data) else None
+        if c is None:
+            print(f"  - {name}: no crossing data (the engine that ran does not record crossings)")
+            continue
+        sanitized_name = os.path.splitext(name)[0]
+        csv_path = os.path.join(output_directory, f"crossing_data_{sanitized_name}.csv")
+        total, stored = c['total'], c['stored']
+        header = [f"# Crossing data for: {name} (pass-through diagnostic object, no power deposited)",
+                  f"# Total crossings: {total}",
+                  f"# Stored crossing records: {stored}",
+                  f"# Fraction stored: {stored / total:.4f}" if total > 0 else "# Fraction stored: N/A (no crossings)"]
+        _write_records_csv(csv_path, header, c['records'], object_name=name)
+        print(f"  - {name}: {stored}/{total} crossings saved to '{csv_path}'")
+    print("Crossing data export complete.")
+
+
+def save_path_data(impact_data, object_names, path_flags, trajectory_directory):
+    """Full paths of the particles that ended on objects with save_paths_of_hits
+    (GPU EM engine): <trajectory_directory>/paths_<object>.vtp, and
+    paths_index_<object>.csv with one row per particle: particle_id,
+    source_index, end_object, end_charge_state, end_kinetic_energy_eV,
+    end_x, end_y, end_z, n_points."""
+    from beamontarget.io.trajectory_export import save_paths_vtp
+    if not any(path_flags):
+        return
+    print(f"\nSaving full paths of hits to '{trajectory_directory}'...")
+    for i, name in enumerate(object_names):
+        if not path_flags[i]:
+            continue
+        p = impact_data[i].get('paths') if i < len(impact_data) else None
+        if p is None:
+            print(f"  - {name}: no paths (the engine that ran does not replay paths)")
+            continue
+        sanitized_name = os.path.splitext(name)[0]
+        os.makedirs(trajectory_directory, exist_ok=True)
+        vtp = os.path.join(trajectory_directory, f"paths_{sanitized_name}.vtp")
+        rows = []
+        for pid, src, pts, cs, en in zip(p['particle_id'], p['source_index'], p['points'],
+                                         p['charge_state'], p['kinetic_energy_eV']):
+            n = len(pts)
+            end = pts[-1] if n else (np.nan, np.nan, np.nan)
+            rows.append({'particle_id': pid, 'source_index': src, 'end_object': name,
+                         'end_charge_state': int(cs[-1]) if n else 0,
+                         'end_kinetic_energy_eV': float(en[-1]) if n else np.nan,
+                         'end_x': end[0], 'end_y': end[1], 'end_z': end[2], 'n_points': n})
+        cols = ['particle_id', 'source_index', 'end_object', 'end_charge_state', 'end_kinetic_energy_eV',
+                'end_x', 'end_y', 'end_z', 'n_points']
+        pd.DataFrame(rows, columns=cols).to_csv(
+            os.path.join(trajectory_directory, f"paths_index_{sanitized_name}.csv"), index=False)
+        written = save_paths_vtp(p, vtp)
+        print(f"  - {name}: {len(rows)} paths -> '{vtp}'" + ("" if written else " (none with 2+ points)"))
 
 
 _SPECIES_LABELS = {-1: "H-", 0: "H0", 1: "H+"}
