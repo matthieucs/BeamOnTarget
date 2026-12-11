@@ -86,12 +86,16 @@ def run_full_simulation(grouped_meshes, particle_source_file, output_subfolder):
     is_diagnostic_flags_per_mesh = []
     save_impact_flags_per_mesh = []
     max_impact_records_per_mesh = []
+    path_flags_per_mesh = []
+    max_path_records_per_mesh = []
     for folder_path, mesh_list in grouped_meshes.items():
         settings = config.GEOMETRY_FOLDERS.get(folder_path, {})
         save_flag = settings.get("save_details", False)
         is_diagnostic = settings.get("is_diagnostic", False)
         save_impact = settings.get("save_impact_data", False)
         max_impacts = settings.get("max_impact_records", None)
+        save_paths = bool(settings.get("save_paths_of_hits", False))
+        max_paths = settings.get("max_path_records", None)
         for mesh in mesh_list:
             original_meshes.append(mesh)
             object_names.append(mesh.metadata['name'])
@@ -99,6 +103,8 @@ def run_full_simulation(grouped_meshes, particle_source_file, output_subfolder):
             is_diagnostic_flags_per_mesh.append(is_diagnostic)
             save_impact_flags_per_mesh.append(save_impact)
             max_impact_records_per_mesh.append(max_impacts)
+            path_flags_per_mesh.append(save_paths)
+            max_path_records_per_mesh.append(max_paths)
             
     face_counts = [len(m.faces) for m in original_meshes]
     if original_meshes:
@@ -112,6 +118,8 @@ def run_full_simulation(grouped_meshes, particle_source_file, output_subfolder):
     # AND ENABLE_DIAGNOSTIC_SURFACES, GPU EM engine only. Off unless both are set.
     diagnostics_on = bool(getattr(config, "ENABLE_DIAGNOSTIC_SURFACES", False))
     pass_through_flags = [bool(f) and diagnostics_on for f in is_diagnostic_flags_per_mesh]
+    paths_warning = ("WARNING: save_paths_of_hits needs TRACKING_MODE 'em_track_then_bvh' with "
+                     "EM_GPU_ENGINE; no paths are written.")
     pass_through_warning = ("WARNING: pass-through diagnostic objects (is_diagnostic + "
                             "ENABLE_DIAGNOSTIC_SURFACES) need TRACKING_MODE 'em_track_then_bvh' with "
                             "EM_GPU_ENGINE; with this engine they absorb particles like any other object.")
@@ -166,6 +174,8 @@ def run_full_simulation(grouped_meshes, particle_source_file, output_subfolder):
         per_species_power = {}  # not available in ray mode
         if any(pass_through_flags):
             print(pass_through_warning)
+        if any(path_flags_per_mesh):
+            print(paths_warning)
     elif tracking_mode == "em_track_then_bvh":
         reaction_model_cfg = dict(config.REACTION_MODEL or {})
         reaction_model_cfg.setdefault(
@@ -190,11 +200,16 @@ def run_full_simulation(grouped_meshes, particle_source_file, output_subfolder):
             em_engine = em_gpu.run_simulation_em_gpu
             if any(pass_through_flags):
                 extra_kwargs["diagnostic_flags"] = pass_through_flags
+            if any(path_flags_per_mesh):
+                extra_kwargs["path_flags"] = path_flags_per_mesh
+                extra_kwargs["max_path_records"] = max_path_records_per_mesh
         elif getattr(config, "EM_FAST_ENGINE", False):
             from beamontarget.engine import em_fast
             em_engine = em_fast.run_simulation_em_fast
-        if any(pass_through_flags) and not extra_kwargs:
+        if any(pass_through_flags) and "diagnostic_flags" not in extra_kwargs:
             print(pass_through_warning)
+        if any(path_flags_per_mesh) and "path_flags" not in extra_kwargs:
+            print(paths_warning)
         deposited_power, impact_data, per_species_power = em_engine(
             scene_mesh,
             face_offsets,
@@ -251,6 +266,9 @@ def run_full_simulation(grouped_meshes, particle_source_file, output_subfolder):
         output.save_impact_data_csv(impact_data, object_names, save_impact_flags_per_mesh, output_dir_for_run)
     if any(pass_through_flags):
         output.save_crossing_data_csv(impact_data, object_names, pass_through_flags, output_dir_for_run)
+    if any(path_flags_per_mesh) and tracking_mode == "em_track_then_bvh":
+        output.save_path_data(impact_data, object_names, path_flags_per_mesh,
+                              os.path.join(output_dir_for_run, config.TRAJECTORY_EXPORT_DIR))
 
     # Automatic visualization is not supported in this memory-safe workflow
     if config.RUN_VISUALIZATION_AFTER_SIM:

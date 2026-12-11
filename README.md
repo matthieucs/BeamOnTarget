@@ -324,7 +324,8 @@ standard engine instead, with a `WARNING` line saying why, whenever it cannot
 run (Warp or the GPU missing, a 3D grid field file, non-`GaussianTwissBeam`
 sources, or any failure during the run). It records impacts
 (`save_impact_data`) itself, and can make objects transparent recording planes
-(`is_diagnostic` + `ENABLE_DIAGNOSTIC_SURFACES`): see
+(`is_diagnostic` + `ENABLE_DIAGNOSTIC_SURFACES`), and replay the full paths
+of the particles that end on chosen objects (`save_paths_of_hits`): see
 [docs/impact_and_crossing_records.md](docs/impact_and_crossing_records.md).
 
 | Option (GUI / config key) | Needs | Default |

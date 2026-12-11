@@ -289,3 +289,73 @@ def test_fallback_warns_that_diagnostics_absorb(warp_ok, capsys):
                                            **ARGS, diagnostic_flags=[True, False, False, False])
     out = capsys.readouterr().out
     assert "absorb" in out
+
+
+# ---------------------------------------------------------------------------
+# Full paths of hits, by replay
+# ---------------------------------------------------------------------------
+
+def test_record_caps_cover_impacts_and_paths():
+    modes = record_modes(4, [True, False, True, False], [False, False, False, True],
+                         [False, True, True, True])
+    assert modes.tolist() == [MODE_RECORD, MODE_RECORD, MODE_RECORD, MODE_PASS]
+    caps = em_gpu.record_caps(modes, [True, False, True, False], [100, None, 10, 7],
+                              [False, True, True, True], [None, 50, 20, 5])
+    assert caps == [100, 50, 20, 7]
+    caps = em_gpu.record_caps(modes, [True, False, True, False], [None] * 4,
+                              [False, True, True, True], None)
+    assert caps == [em_gpu.DEFAULT_GPU_RECORD_CAP, em_gpu.DEFAULT_PATH_RECORDS,
+                    em_gpu.DEFAULT_GPU_RECORD_CAP, em_gpu.DEFAULT_GPU_RECORD_CAP]
+
+
+def test_replayed_paths_end_at_the_recorded_impact(warp_ok):
+    """Fields and reactions on: each replayed path ends where the run's particle hit."""
+    from test_em_engines import FIELD, REACTIONS, _scene as em_scene, _sources
+    sc, off, cnt = em_scene()
+    np.random.seed(21)
+    p, imp, _ = em_gpu.run_simulation_em_gpu(
+        sc, off, cnt, _sources(n=5000), lambda e: np.ones_like(e), 20_000, 1,
+        em_step_length_m=0.02, em_max_steps=2000, external_field_cfg=FIELD, reaction_model_cfg=REACTIONS,
+        bounding_box_min_corner_m=[-0.5, -1.0, -1.0], bounding_box_max_corner_m=[5.0, 1.0, 1.0],
+        save_impact_flags=[True, False, False], max_impact_records=[None, None, None],
+        path_flags=[True, True, False], max_path_records=[40, None])
+    for o in (0, 1):
+        pth = imp[o]["paths"]
+        n_want = 40 if o == 0 else min(em_gpu.DEFAULT_PATH_RECORDS, imp[o]["total_hits"])
+        assert len(pth["particle_id"]) == n_want > 0
+        assert pth["max_end_deviation_m"] < 1e-9
+        for pts, cs, en in zip(pth["points"], pth["charge_state"], pth["kinetic_energy_eV"]):
+            assert len(pts) >= 2 and len(cs) == len(en) == len(pts)
+            np.testing.assert_allclose(pts[0, 0], 0.0, atol=1e-12)        # starts on the source plane
+            assert cs[0] == -1 and set(np.unique(cs)) <= {-1, 0, 1}
+            np.testing.assert_allclose(en[0], 1.0e5, rtol=1e-6)
+    # replayed particles are among the recorded impacts of object 0
+    rec_ids = {r[-1] for r in imp[0]["records"]}
+    assert set(imp[0]["paths"]["particle_id"]) <= rec_ids
+    # path-only object: its impact records stay internal (no impact file), power unchanged
+    assert "paths" not in imp[2]
+
+
+def test_replay_through_pass_through_planes(warp_ok):
+    p, imp, _ = _run(_scene(), n=2000, diagnostic_flags=[True, True, True, False],
+                     path_flags=[False, False, False, True], max_path_records=[None, None, None, 25])
+    pth = imp[3]["paths"]
+    assert len(pth["particle_id"]) == 25 and pth["max_end_deviation_m"] < 1e-9
+    for pts in pth["points"]:
+        np.testing.assert_allclose(pts[-1, 0], 3.95, atol=1e-5)          # through the planes, onto the plate
+
+
+def test_path_files(tmp_path):
+    pts = np.array([[0.0, 0, 0], [1.0, 0, 0], [2.0, 0.1, 0]])
+    paths = {"particle_id": [5, 6], "source_index": [3, 4], "points": [pts, pts[:1]],
+             "charge_state": [np.array([-1, 0, 0]), np.array([0])],
+             "kinetic_energy_eV": [np.full(3, E0), np.full(1, E0)], "max_end_deviation_m": 0.0}
+    data = [{"total_hits": 2, "stored_hits": 0, "records": [], "paths": paths}]
+    output.save_path_data(data, ["cal.stl"], [True], str(tmp_path / "TRAJ"))
+    df = pd.read_csv(tmp_path / "TRAJ" / "paths_index_cal.csv")
+    assert df["particle_id"].tolist() == [5, 6] and df["end_charge_state"].tolist() == [0, 0]
+    assert df["end_x"][0] == 2.0 and df["n_points"].tolist() == [3, 1]
+    import pyvista as pv
+    poly = pv.read(str(tmp_path / "TRAJ" / "paths_cal.vtp"))
+    assert poly.n_points == 3 and poly.n_lines == 1
+    assert poly.point_data["ChargeState"].tolist() == [-1, 0, 0]

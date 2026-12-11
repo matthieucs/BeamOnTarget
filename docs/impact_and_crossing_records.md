@@ -17,6 +17,8 @@ the folder):
 |---|---|---|
 | `save_impact_data` | `false` | Write `impact_data_<object>.csv`: the particles that end on the object. |
 | `max_impact_records` | `null` | Most rows per object (a uniform random sample of them). `null`: all rows on the CPU engines; on the GPU EM engine 1,000,000 (`em_gpu.DEFAULT_GPU_RECORD_CAP`), so that memory stays bounded. Also caps the crossing files. |
+| `save_paths_of_hits` | `false` | GPU EM engine: after the run, replay the particles that ended on the object and write their full paths (below). |
+| `max_path_records` | `null` | Most paths per object (a uniform random sample of the particles that ended on it). `null`: 1,000 (`em_gpu.DEFAULT_PATH_RECORDS`). |
 | `is_diagnostic` | `false` | With `ENABLE_DIAGNOSTIC_SURFACES` (below) and the GPU EM engine: the folder's objects are pass-through recording surfaces. Otherwise it only makes the object fainter in the setup plot, as before. |
 
 Global:
@@ -84,6 +86,30 @@ rid = pd.read_csv("crossing_data_RID_exit_plane.csv", comment="#")
 m = cal.merge(rid, on="particle_id", suffixes=("_cal", "_rid"))
 ```
 
+**Full paths of hits** (`save_paths_of_hits`, GPU EM engine only), in the
+run's trajectory folder (`TRAJECTORY_EXPORT_DIR`, default `TRAJECTORIES/`):
+
+- `paths_<object>.vtp`: one polyline per particle, from its start on the
+  source plane to its impact on the object, one point per step. Point arrays
+  as in `trajectories.vtp`: `ParticleID`, `SourceIndex`, `ChargeState`,
+  `KineticEnergy_eV`, `StepIndex`. Open it in ParaView and colour by
+  `ChargeState` to see where each particle was neutralised or stripped.
+- `paths_index_<object>.csv`: one row per path: `particle_id`, `source_index`,
+  `end_object`, `end_charge_state`, `end_kinetic_energy_eV`, `end_x/y/z`,
+  `n_points`.
+
+How it works: no path is stored during the run, which would be impossible for
+10^8 particles. During the run the object's impacts are recorded, as for
+`save_impact_data`, which gives the particle ids. Afterwards, only those
+particles are traced again on the GPU with a third kernel variant, which
+writes every step. A particle's random numbers depend only on the run seed
+and its id, so the replayed particle follows exactly the same path. The log
+prints the largest distance between a replayed path's end and the recorded
+impact point (0 in the tests). Pass-through objects are crossed in the replay
+too. Device memory for the replay is bounded: paths are replayed in groups
+that fit in 256 MB (`PATH_BUFFER_BYTES`). Each path takes
+`(EM_MAX_STEPS + 2) x 36` bytes.
+
 ## Engines
 
 | Engine | Impact records | Pass-through objects |
@@ -93,6 +119,10 @@ m = cal.merge(rid, on="particle_id", suffixes=("_cal", "_rid"))
 | Standard EM (CPU) | yes | no (they absorb) |
 | Fast EM (`EM_FAST_ENGINE`) | runs the standard EM engine instead | no (they absorb) |
 | GPU EM (`EM_GPU_ENGINE`) | yes, on the GPU | yes |
+
+Full paths of hits (`save_paths_of_hits`): GPU EM engine only. The other
+engines print a `WARNING` and write no paths. For them, use
+`TRAJECTORY_EXPORT_ENABLED`.
 
 When pass-through is configured for an engine that cannot do it, the log has a
 `WARNING` and the objects absorb particles as before.

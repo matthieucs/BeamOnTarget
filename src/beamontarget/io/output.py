@@ -345,4 +345,41 @@ def save_crossing_data_csv(impact_data, object_names, pass_through_flags, output
     print("Crossing data export complete.")
 
 
+def save_path_data(impact_data, object_names, path_flags, trajectory_directory):
+    """Full paths of the particles that ended on objects with save_paths_of_hits
+    (GPU EM engine): <trajectory_directory>/paths_<object>.vtp, and
+    paths_index_<object>.csv with one row per particle: particle_id,
+    source_index, end_object, end_charge_state, end_kinetic_energy_eV,
+    end_x, end_y, end_z, n_points."""
+    from beamontarget.io.trajectory_export import save_paths_vtp
+    if not any(path_flags):
+        return
+    print(f"\nSaving full paths of hits to '{trajectory_directory}'...")
+    for i, name in enumerate(object_names):
+        if not path_flags[i]:
+            continue
+        p = impact_data[i].get('paths') if i < len(impact_data) else None
+        if p is None:
+            print(f"  - {name}: no paths (the engine that ran does not replay paths)")
+            continue
+        sanitized_name = os.path.splitext(name)[0]
+        os.makedirs(trajectory_directory, exist_ok=True)
+        vtp = os.path.join(trajectory_directory, f"paths_{sanitized_name}.vtp")
+        rows = []
+        for pid, src, pts, cs, en in zip(p['particle_id'], p['source_index'], p['points'],
+                                         p['charge_state'], p['kinetic_energy_eV']):
+            n = len(pts)
+            end = pts[-1] if n else (np.nan, np.nan, np.nan)
+            rows.append({'particle_id': pid, 'source_index': src, 'end_object': name,
+                         'end_charge_state': int(cs[-1]) if n else 0,
+                         'end_kinetic_energy_eV': float(en[-1]) if n else np.nan,
+                         'end_x': end[0], 'end_y': end[1], 'end_z': end[2], 'n_points': n})
+        cols = ['particle_id', 'source_index', 'end_object', 'end_charge_state', 'end_kinetic_energy_eV',
+                'end_x', 'end_y', 'end_z', 'n_points']
+        pd.DataFrame(rows, columns=cols).to_csv(
+            os.path.join(trajectory_directory, f"paths_index_{sanitized_name}.csv"), index=False)
+        written = save_paths_vtp(p, vtp)
+        print(f"  - {name}: {len(rows)} paths -> '{vtp}'" + ("" if written else " (none with 2+ points)"))
+
+
 _SPECIES_LABELS = {-1: "H-", 0: "H0", 1: "H+"}

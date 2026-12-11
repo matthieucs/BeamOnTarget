@@ -206,3 +206,37 @@ class TrajectoryRecorder:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         poly.save(path, binary=True)
         return True
+
+
+def save_paths_vtp(paths, path) -> bool:
+    """Write replayed full paths (em_gpu.replay_paths) as one polyline per particle.
+
+    Same point arrays as trajectories.vtp: ParticleID, SourceIndex, ChargeState,
+    KineticEnergy_eV, StepIndex (0 = start point; the last point is the impact).
+    False if there is no path with at least two points.
+    """
+    pts_all, lines = [], []
+    arrays = {k: [] for k in ("ParticleID", "SourceIndex", "ChargeState", "KineticEnergy_eV", "StepIndex")}
+    offset = 0
+    for pid, src, pts, cs, en in zip(paths["particle_id"], paths["source_index"], paths["points"],
+                                     paths["charge_state"], paths["kinetic_energy_eV"]):
+        n = len(pts)
+        if n < 2:
+            continue
+        pts_all.append(np.asarray(pts, dtype=np.float64))
+        lines.append(np.concatenate([[n], np.arange(offset, offset + n)]))
+        arrays["ParticleID"].append(np.full(n, pid, dtype=np.int64))
+        arrays["SourceIndex"].append(np.full(n, src, dtype=np.int32))
+        arrays["ChargeState"].append(np.asarray(cs, dtype=np.int32))
+        arrays["KineticEnergy_eV"].append(np.asarray(en, dtype=np.float64))
+        arrays["StepIndex"].append(np.arange(n, dtype=np.int32))
+        offset += n
+    if not pts_all:
+        return False
+    poly = pv.PolyData(np.vstack(pts_all))
+    poly.lines = np.concatenate(lines).astype(np.int64)
+    for name, parts in arrays.items():
+        poly.point_data[name] = np.concatenate(parts)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    poly.save(path, binary=True)
+    return True
